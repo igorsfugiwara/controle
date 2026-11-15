@@ -11,8 +11,11 @@ import { LgTv } from './lg.mjs';
 import { FireTv, ADB } from './fire.mjs';
 import { NetcastTv } from './netcast.mjs';
 import { SamsungTv } from './samsung.mjs';
+import { startMdns } from './mdns.mjs';
 
 const PORT = Number(process.env.PORT ?? 8787);
+// Nome na rede: http://controle.local:8787. CONTROLE_NOME=sala vira sala.local; vazio desliga.
+const MDNS_NAME = process.env.CONTROLE_NOME ?? 'controle';
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const SUPPORTED = new Set(['lg', 'netcast', 'samsung', 'fire', 'android']);
 const KIND_NAME = { lg: 'TV LG', netcast: 'TV LG', samsung: 'TV Samsung', fire: 'Fire Stick', android: 'Projetor' };
@@ -231,11 +234,17 @@ wss.on('connection', (ws) => {
 // ---- partida ----
 for (const device of config.devices) if (SUPPORTED.has(device.kind)) makeDriver(device);
 
+let stopMdns = () => {};
 server.listen(PORT, '0.0.0.0', () => {
   const ips = Object.values(networkInterfaces()).flat()
     .filter((n) => n && n.family === 'IPv4' && !n.internal && !n.address.startsWith('192.168.122.'))
     .map((n) => n.address);
   console.log(`Controle no ar: ${ips.map((ip) => `http://${ip}:${PORT}`).join('  ')}`);
+  if (MDNS_NAME) {
+    const mdns = startMdns(MDNS_NAME);
+    console.log(`Também em: http://${mdns.name}:${PORT}`);
+    stopMdns = mdns.stop;
+  }
   console.log(`Aparelhos salvos em ${CONFIG_FILE}; adb: ${ADB}`);
   runDiscovery().catch(() => {});
 });
@@ -246,6 +255,7 @@ setInterval(() => { runDiscovery().catch(() => {}); }, 30_000);
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     for (const d of drivers.values()) d.stop();
+    stopMdns();
     server.close();
     process.exit(0);
   });

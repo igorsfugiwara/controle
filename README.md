@@ -88,9 +88,13 @@ Vai aparecer uma linha assim:
 
 ```
 Controle no ar: http://192.168.0.12:8787
+Também em: http://controle.local:8787
 ```
 
-Esse é o **endereço do controle**. Anote: é ele que você vai abrir no celular.
+Esse é o **endereço do controle**: é ele que você vai abrir no celular. O mais fácil de
+lembrar é **http://controle.local:8787**, que continua valendo mesmo se o IP do computador
+mudar. Se o seu celular não abrir pelo nome (alguns Android mais antigos não entendem `.local`),
+use o endereço com números.
 
 **Avisos que podem aparecer:**
 
@@ -106,7 +110,8 @@ sempre, veja o [Passo 6](#passo-6--deixar-ligado-sozinho).
 ## Passo 4 — Abrir no celular
 
 1. Conecte o celular no **Wi-Fi de casa**.
-2. No Chrome do celular, digite o endereço que apareceu, por exemplo `http://192.168.0.12:8787`.
+2. No Chrome do celular, digite **`controle.local:8787`**. Se não abrir, use o endereço com
+   números que apareceu, por exemplo `http://192.168.0.12:8787`.
 3. Toque em **Procurar aparelhos**. A TV e o Fire precisam estar ligados.
 
 **Ícone na tela inicial (Android):** no Chrome, toque nos **⋮** → **Adicionar à tela inicial**.
@@ -183,6 +188,17 @@ Assim você não precisa abrir o terminal toda vez que ligar o computador.
 
 ### Windows
 
+Jeito rápido: abra o **Prompt de Comando** (`cmd`) **dentro da pasta do Controle** e rode
+uma vez:
+
+```bat
+echo call "%cd%\deploy\iniciar-windows.cmd" > "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\controle.cmd"
+```
+
+Para parar de ligar sozinho: `del "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\controle.cmd"`.
+
+Jeito com o mouse:
+
 1. Aperte **Win + R**, digite `shell:startup` e Enter. Abre uma pasta.
 2. Em outra janela, abra a pasta do Controle → `deploy`.
 3. Clique com o botão direito em `iniciar-windows.cmd` → **Mostrar mais opções** →
@@ -244,7 +260,14 @@ opção de ligar pela rede (Passo 5) para o botão vermelho do celular ligar a T
 Abra antes o campo de texto na TV (a lupa da busca, por exemplo) e depois escreva no celular.
 
 **Mudou o endereço do controle.**
-O IP do computador mudou. Veja o novo na janela da ponte e reserve um IP fixo no roteador.
+O IP do computador mudou. Use `http://controle.local:8787`, que segue o computador, ou veja
+o novo IP na janela da ponte e reserve um IP fixo no roteador.
+
+**`controle.local` não abre.**
+Alguns Android antigos e algumas redes não resolvem nomes `.local`. Use o endereço com números.
+No Windows, confira se a rede está como **Privada** (o Firewall bloqueia a porta 5353 em rede
+pública). Dois computadores com a ponte na mesma casa? Dê um nome diferente a um deles:
+`CONTROLE_NOME=sala npm start` vira `sala.local`.
 
 ## Onde ficam os dados
 
@@ -271,7 +294,8 @@ use a rede de convidados do roteador. Nunca abra a porta 8787 no roteador para a
   o canal do app oficial da Amazon pareado por PIN), e o mesmo `fire.mjs` para Android via ADB.
 - `public/`: a página do controle (HTML, CSS e JS puros, sem build).
 - Porta: `PORT=8787` (padrão). Arquivo de aparelhos: `CONTROLE_CONFIG=/caminho/aparelhos.json`.
-  ADB: `ADB=/caminho/adb`.
+  ADB: `ADB=/caminho/adb`. Nome na rede: `CONTROLE_NOME=controle` (padrão; vazio desliga).
+- `mdns.mjs`: responde por `<nome>.local` via mDNS (UDP 5353), sem dependência.
 
 ```bash
 npm run dev   # reinicia sozinho a cada mudança
