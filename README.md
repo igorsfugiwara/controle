@@ -217,20 +217,46 @@ pm2 startup
 
 O último comando mostra uma linha começando com `sudo`. Copie, cole e rode essa linha.
 
-### Linux (systemd)
+### Linux (systemd) e Raspberry Pi
 
-Dentro da pasta do Controle:
+Dentro da pasta do Controle, um comando só:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-sed "s#^WorkingDirectory=.*#WorkingDirectory=$PWD#" deploy/controle.service > ~/.config/systemd/user/controle.service
-systemctl --user daemon-reload
-systemctl --user enable --now controle
-loginctl enable-linger "$USER"
+bash deploy/instalar-linux.sh
 ```
 
-O último comando faz subir mesmo antes de alguém fazer login. Para ver o que está acontecendo:
+Ele instala o Node.js se faltar (o do Raspberry Pi OS costuma ser velho), as dependências e o
+`adb`, cria o serviço e deixa a ponte ligando sozinha, mesmo antes de alguém fazer login. Pode
+rodar de novo depois de atualizar. Para ver o que está acontecendo:
 `journalctl --user -u controle -f`.
+
+### Raspberry Pi: a ponte sem precisar do computador ligado
+
+Um **Raspberry Pi Zero 2 W** (gasta uns 2 W) faz o papel do computador o tempo todo. Precisa
+dele, de uma fonte micro-USB de 5 V / 2,5 A e de um cartão microSD de 16 GB ou mais.
+
+1. No computador, instale o [Raspberry Pi Imager](https://www.raspberrypi.com/software/) e grave
+   o **Raspberry Pi OS Lite (64-bit)** no cartão. Na engrenagem do Imager, antes de gravar:
+   nome do aparelho `controle-pi`, ative o **SSH**, crie usuário e senha e preencha o **Wi-Fi de casa**.
+2. Coloque o cartão no Pi e ligue na tomada. Espere uns 2 minutos.
+3. No computador, entre nele: `ssh SEU_USUARIO@controle-pi.local`.
+4. Lá dentro:
+
+   ```bash
+   sudo apt-get update && sudo apt-get install -y git
+   git clone https://github.com/igorsfugiwara/controle.git
+   cd controle && bash deploy/instalar-linux.sh
+   ```
+
+5. Copie os pareamentos que já existem no computador para não parear de novo. Rode no computador:
+
+   ```bash
+   ssh SEU_USUARIO@controle-pi.local 'mkdir -p ~/.config/controle'
+   scp ~/.config/controle/aparelhos.json SEU_USUARIO@controle-pi.local:~/.config/controle/
+   ssh SEU_USUARIO@controle-pi.local 'systemctl --user restart controle'
+   ```
+6. Desligue a ponte do computador (`systemctl --user disable --now controle`) para as duas não
+   brigarem pelo nome `controle.local`.
 
 ## Atualizar
 

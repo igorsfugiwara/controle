@@ -90,10 +90,21 @@ export function startMdns(hostname = 'controle', { log = console.log } = {}) {
   const name = `${hostname.toLowerCase()}.local`;
   const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 
+  // Entra no grupo em cada placa nova. Devolve true se apareceu alguma: no
+  // boot a ponte costuma subir antes do Wi-Fi, e a placa chega segundos depois.
+  const joined = new Set();
   const join = () => {
-    for (const { address } of lanAddresses()) {
+    let nova = false;
+    const agora = lanAddresses();
+    // Placa que sumiu (Wi-Fi caiu) sai da lista, para entrar de novo quando voltar.
+    for (const a of joined) if (!agora.some((n) => n.address === a)) joined.delete(a);
+    for (const { address } of agora) {
+      if (joined.has(address)) continue;
       try { sock.addMembership(GROUP, address); } catch { /* já estava no grupo */ }
+      joined.add(address);
+      nova = true;
     }
+    return nova;
   };
 
   const announce = () => {
@@ -134,8 +145,9 @@ export function startMdns(hostname = 'controle', { log = console.log } = {}) {
     setTimeout(announce, 1000);
   });
 
-  // Wi-Fi que cai e volta: entra de novo no grupo.
-  const timer = setInterval(join, 60_000);
+  // Wi-Fi que chega depois do boot, cai e volta, ou troca de IP: confere a
+  // cada 5 s e se anuncia assim que a placa aparece.
+  const timer = setInterval(() => { if (join()) announce(); }, 5_000);
   timer.unref();
 
   return { name, stop: () => { clearInterval(timer); try { sock.close(); } catch { /* ok */ } } };
