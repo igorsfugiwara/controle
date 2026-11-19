@@ -87,12 +87,12 @@ npm start
 Vai aparecer uma linha assim:
 
 ```
-Controle no ar: http://192.168.0.12:8787
-Também em: http://controle.local:8787
+Controle no ar: https://192.168.0.12:8787
+Também em: https://controle.local:8787
 ```
 
 Esse é o **endereço do controle**: é ele que você vai abrir no celular. O mais fácil de
-lembrar é **http://controle.local:8787**, que continua valendo mesmo se o IP do computador
+lembrar é **controle.local:8787**, que continua valendo mesmo se o IP do computador
 mudar. Se o seu celular não abrir pelo nome (alguns Android mais antigos não entendem `.local`),
 use o endereço com números.
 
@@ -107,12 +107,28 @@ use o endereço com números.
 Enquanto essa janela do terminal estiver aberta, o controle funciona. Para deixar ligado
 sempre, veja o [Passo 6](#passo-6--deixar-ligado-sozinho).
 
-## Passo 4 — Abrir no celular
+## Passo 4 — Abrir no celular (e parear)
+
+O controle só funciona por conexão segura (HTTPS) e só para celular **pareado**. Assim, nem
+uma visita no seu Wi-Fi nem um site malicioso aberto no celular de alguém conseguem mexer na
+sua TV. Na primeira vez, em cada celular:
 
 1. Conecte o celular no **Wi-Fi de casa**.
-2. No Chrome do celular, digite **`controle.local:8787`**. Se não abrir, use o endereço com
-   números que apareceu, por exemplo `http://192.168.0.12:8787`.
-3. Toque em **Procurar aparelhos**. A TV e o Fire precisam estar ligados.
+2. No navegador do celular, digite **`controle.local:8787`** (sem `https://`). Se não abrir,
+   use o endereço com números que apareceu, por exemplo `192.168.0.12:8787`.
+3. A página pede para **instalar o certificado** da ponte e mostra o passo a passo do seu
+   celular (Android, iPhone ou computador). É uma vez só por aparelho. O certificado é
+   restrito: só vale para endereços da sua casa (`.local` e IPs internos) e não consegue se
+   passar por nenhum site da internet.
+4. Toque em **Abrir o controle**. Vai pedir um **código de 6 dígitos**. Para gerar:
+   - no computador da ponte, dentro da pasta do Controle: `npm run parear`
+   - ou num celular que já está pareado: engrenagem → **Parear outro celular**.
+
+   O código vale 10 minutos, serve uma vez só e morre depois de 5 erros.
+5. Toque em **Procurar aparelhos**. A TV e o Fire precisam estar ligados.
+
+Para tirar o acesso de um celular (perdeu, vendeu, era de visita): engrenagem →
+**Celulares com acesso** → **Tirar**. Ele cai na hora.
 
 **Ícone na tela inicial (Android):** no Chrome, toque nos **⋮** → **Adicionar à tela inicial**.
 Se não achar no menu, role até o fim; em alguns celulares fica em **Compartilhar** →
@@ -286,8 +302,17 @@ opção de ligar pela rede (Passo 5) para o botão vermelho do celular ligar a T
 Abra antes o campo de texto na TV (a lupa da busca, por exemplo) e depois escreva no celular.
 
 **Mudou o endereço do controle.**
-O IP do computador mudou. Use `http://controle.local:8787`, que segue o computador, ou veja
-o novo IP na janela da ponte e reserve um IP fixo no roteador.
+O IP do computador mudou. Use `controle.local:8787`, que segue o computador, ou veja
+o novo IP na janela da ponte e reserve um IP fixo no roteador. A ponte refaz o certificado
+sozinha para o IP novo; o celular não precisa instalar de novo.
+
+**O navegador avisa que a conexão "não é particular".**
+Falta instalar o certificado neste aparelho: abra `controle.local:8787/certificado` e siga
+os passos. Confira se a impressão digital mostrada é a mesma que o `npm run parear` mostra
+no computador.
+
+**Perdi o acesso em todos os celulares.**
+No computador da ponte, rode `npm run parear` e pareie de novo.
 
 **`controle.local` não abre.**
 Alguns Android antigos e algumas redes não resolvem nomes `.local`. Use o endereço com números.
@@ -303,17 +328,39 @@ Tudo fica no computador que roda a ponte, num arquivo **fora** desta pasta:
 - Windows: `C:\Users\SEU-USUARIO\.config\controle\aparelhos.json`
 
 Lá estão os aparelhos e as chaves de pareamento. Apagar esse arquivo faz a ponte esquecer
-tudo e parear de novo.
+tudo e parear de novo. Na mesma pasta ficam `pareados.json` (os celulares com acesso; só o
+hash de cada um, não dá para entrar copiando o arquivo) e `https/` (o certificado e a chave
+dele). Todos só podem ser lidos pelo seu usuário.
 
-**Segurança:** qualquer pessoa no Wi-Fi da sua casa consegue abrir o controle. Para visitas,
-use a rede de convidados do roteador. Nunca abra a porta 8787 no roteador para a internet.
+## Segurança
+
+- **HTTPS** com um certificado próprio da ponte, restrito a endereços da casa (Name
+  Constraints: `.local`, `localhost` e IPs 10/8, 172.16/12, 192.168/16). Mesmo que alguém
+  roube a chave dele, não consegue se passar por nenhum site da internet.
+- **Só celular pareado** com código de 6 dígitos (10 minutos, uso único, 5 erros e morre,
+  10 tentativas por minuto). O celular guarda um cookie `__Host-` (só HTTPS, invisível para
+  JavaScript, nunca enviado por outro site). Dá para tirar qualquer celular a qualquer hora.
+- **Sites maliciosos barrados:** a ponte confere o nome pelo qual foi chamada (contra
+  *DNS rebinding*) e a origem de cada conexão (WebSocket não passa pelo CORS, então isso é
+  conferido à mão).
+- **Página travada:** Content-Security-Policy sem script de fora, sem iframe, sem referrer.
+- **Só endereços de casa:** a ponte não aceita cadastrar aparelho com IP de fora da rede
+  doméstica.
+- Nunca abra a porta 8787 no roteador para a internet. Para visitas, a rede de convidados
+  do roteador continua sendo o melhor.
+- **Projetor/TV box Android com ADB por rede:** o ADB desses aparelhos costuma vir aberto
+  para qualquer um no Wi-Fi, sem senha. Isso é do aparelho, não da ponte: quem estiver na
+  sua rede consegue mexer nele por fora do Controle.
 
 ---
 
 ## Para quem programa
 
-- `src/server.mjs`: servidor HTTP e WebSocket (`/ws`), descoberta por SSDP a cada 30 s, roteia
-  os comandos para os drivers.
+- `src/server.mjs`: HTTP e HTTPS na mesma porta (o HTTP só entrega o certificado e redireciona),
+  WebSocket (`/ws`) só para celular pareado, descoberta por SSDP a cada 30 s, roteia os comandos
+  para os drivers.
+- `src/certificado.mjs` (AC restrita + certificado do servidor, refeito sozinho quando o IP muda),
+  `src/seguranca.mjs` (códigos e celulares pareados), `src/parear.mjs` (`npm run parear`).
 - Um driver por marca em `src/` com `start()`, `stop()`, `run(action, args)` e `status`:
   `lg.mjs` (webOS, WebSocket 3001/3000), `netcast.mjs` (LG 2012–2013, HTTP/ROAP 8080),
   `samsung.mjs` (Tizen, WebSocket 8001/8002), `fire.mjs` (ADB 5555, e `fire-lightning.mjs`,
@@ -325,7 +372,8 @@ use a rede de convidados do roteador. Nunca abra a porta 8787 no roteador para a
 
 ```bash
 npm run dev   # reinicia sozinho a cada mudança
-npm test      # sobe uma TV LG e uma TV Samsung falsas e confere pareamento, comandos, apps e texto
+npm test      # TVs falsas (pareamento, comandos, apps, texto) + códigos, sessões e certificado
+npm run parear  # gera o código para parear um celular (a ponte precisa estar rodando)
 ```
 
 Faltam Android TV/Google TV sem ADB (protocolo de controle remoto do Google) e Roku

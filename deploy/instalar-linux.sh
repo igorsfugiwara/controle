@@ -49,8 +49,10 @@ sleep 2
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 passo "Pronto!"
 echo "No celular, no mesmo Wi-Fi, abra:"
-echo "   http://controle.local:8787"
-[ -n "$IP" ] && echo "   (ou http://$IP:8787)"
+echo "   controle.local:8787"
+[ -n "$IP" ] && echo "   (ou $IP:8787)"
+echo "Na primeira vez a página ensina a instalar o certificado. Depois, para o código:"
+echo "   npm run parear"
 echo
 echo "Ver o que está acontecendo:  journalctl --user -u controle -f"
 echo "Reiniciar depois de atualizar: systemctl --user restart controle"

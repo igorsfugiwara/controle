@@ -9,6 +9,9 @@ ExecStart=/usr/bin/env node src/server.mjs
 Restart=always
 RestartSec=3
 Environment=PORT=8787
+# Arquivos novos (certificado, chaves, pareados) só para o seu usuário; sem ganhar privilégio.
+UMask=0077
+NoNewPrivileges=true
 
 [Install]
 WantedBy=default.target

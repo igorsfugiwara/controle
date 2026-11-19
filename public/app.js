@@ -26,10 +26,12 @@ let selectedId = store.get('controle.aparelho');
 function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   ws.onopen = () => { $('#conn').hidden = true; };
-  ws.onclose = () => {
+  ws.onclose = async (ev) => {
     $('#conn').hidden = false;
     for (const w of waiting.values()) w.reject(new Error('Sem conexão com o computador'));
     waiting.clear();
+    // Recusado ou removido: volta para a tela de parear em vez de insistir.
+    if (ev.code === 4401 || (await estadoSessao()) === 'nao') { mostrarPareamento(ev.code === 4401 ? 'Este celular foi removido. Peça um código novo.' : ''); return; }
     setTimeout(connect, 1500);
   };
   ws.onmessage = (ev) => {
@@ -58,6 +60,66 @@ function call(payload, { quiet = false } = {}) {
 }
 
 const run = (device, action, args) => call({ device, action, args }).catch(() => {});
+
+// ---------- pareamento (só celular com código mexe na TV) ----------
+async function estadoSessao() {
+  try {
+    const r = await fetch('/api/sessao', { cache: 'no-store', credentials: 'same-origin' });
+    return (await r.json()).pareado ? 'sim' : 'nao';
+  } catch { return 'erro'; }
+}
+
+function palpiteNome() {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua)) return 'iPad';
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Celular Android' : 'Tablet Android';
+  return 'Computador';
+}
+
+function mostrarPareamento(motivo = '') {
+  closeSheet();
+  document.body.classList.add('sem-par');
+  $('#conn').hidden = true;
+  $('#tabs').replaceChildren();
+  renderedKey = '';
+  const codigo = h('input', { class: 'pair__code', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '7', placeholder: '000 000', 'aria-label': 'Código de 6 dígitos', required: true });
+  const nome = h('input', { class: 'pair__input', value: palpiteNome(), maxlength: '40', 'aria-label': 'Nome deste celular' });
+  const aviso = h('p', { class: 'pair__err', role: 'alert' }, motivo);
+  const botao = h('button', { class: 'btn btn--primary', type: 'submit' }, 'Parear');
+  const enviar = async () => {
+    aviso.textContent = '';
+    botao.disabled = true;
+    try {
+      const r = await fetch('/api/parear', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ codigo: codigo.value, nome: nome.value }),
+      });
+      const dados = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(dados.erro || 'Não deu certo.');
+      document.body.classList.remove('sem-par');
+      $('#stage').replaceChildren();
+      toast('Celular pareado');
+      connect();
+    } catch (e) {
+      aviso.textContent = e.message === 'Failed to fetch' ? 'Sem conexão com o computador.' : e.message;
+      codigo.select();
+    } finally { botao.disabled = false; }
+  };
+  $('#stage').replaceChildren(h('form', { class: 'pair', onsubmit: (e) => { e.preventDefault(); enviar(); } },
+    h('h1', { class: 'pair__title' }, 'Parear este celular'),
+    h('p', { class: 'pair__text' }, 'Para ninguém de fora mexer na sua TV, cada celular entra uma vez com um código.'),
+    h('label', { class: 'pair__label' }, 'Código', codigo),
+    h('label', { class: 'pair__label' }, 'Nome deste celular', nome),
+    botao,
+    aviso,
+    h('details', { class: 'help' }, h('summary', {}, 'Onde pego o código?'),
+      h('ol', {},
+        h('li', {}, 'Em outro celular já pareado: toque na engrenagem → “Parear outro celular”.'),
+        h('li', {}, 'Ou no computador onde a ponte roda, na pasta do Controle: npm run parear')))));
+  setTimeout(() => codigo.focus(), 50);
+}
 
 // ---------- utilidades ----------
 let toastTimer;
@@ -480,7 +542,8 @@ function openSettings(autoSearch) {
     searchBtn, result,
     h('p', { class: 'section-title' }, 'Adicionar pelo IP'),
     addForm(),
-    help()));
+    help(),
+    secaoSeguranca()));
   drawList();
   devicesListeners.add(drawList);
   sheetCleanup = () => devicesListeners.delete(drawList);
@@ -516,6 +579,50 @@ function addForm() {
   } }, 'Adicionar'));
 }
 
+const quando = (t) => {
+  const min = Math.round((Date.now() - t) / 60_000);
+  if (min < 60) return 'agora há pouco';
+  if (min < 48 * 60) return `há ${Math.round(min / 60)} h`;
+  return `há ${Math.round(min / 1440)} dias`;
+};
+
+function secaoSeguranca() {
+  const lista = h('div', { class: 'list' });
+  const caixaCodigo = h('div', {});
+  const desenhar = async () => {
+    let sessoes;
+    try { sessoes = await call({ op: 'sessoes' }, { quiet: true }); } catch { return; }
+    sessoes.sort((a, b) => Number(b.atual) - Number(a.atual) || b.vista - a.vista);
+    lista.replaceChildren(...sessoes.map((s) => h('div', { class: 'dev' },
+      h('div', { class: 'dev__top' }, h('span', { class: 'dev__name' }, s.nome), s.atual ? h('span', { class: 'tag' }, 'este') : null),
+      h('div', { class: 'dev__meta' }, `Pareado em ${new Date(s.criada).toLocaleDateString('pt-BR')} · usado ${s.atual ? 'agora' : quando(s.vista)}`),
+      h('div', { class: 'dev__actions' }, h('button', { class: 'btn btn--sm btn--danger', onclick: async () => {
+        if (s.atual) {
+          if (!confirm('Tirar este celular? Para voltar, vai precisar de um código novo.')) return;
+          await fetch('/api/sair', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => {});
+          try { ws?.close(); } catch {}
+          mostrarPareamento();
+          return;
+        }
+        if (!confirm(`Tirar “${s.nome}”? Ele perde o acesso na hora.`)) return;
+        call({ op: 'revogar', sessao: s.id }).then(() => { toast('Removido'); desenhar(); }).catch(() => {});
+      } }, s.atual ? 'Sair deste celular' : 'Tirar')))));
+  };
+  const gerar = async () => {
+    let r;
+    try { r = await call({ op: 'codigo' }); } catch { return; }
+    caixaCodigo.replaceChildren(
+      h('div', { class: 'pair-code', 'aria-label': `Código ${r.codigo.split('').join(' ')}` }, `${r.codigo.slice(0, 3)} ${r.codigo.slice(3)}`),
+      h('p', { class: 'empty' }, 'Digite no outro celular. Vale 10 minutos e serve uma vez só.'));
+  };
+  desenhar();
+  return h('div', {},
+    h('p', { class: 'section-title' }, 'Celulares com acesso'),
+    lista,
+    h('button', { class: 'btn btn--gap', onclick: gerar }, 'Parear outro celular'),
+    caixaCodigo);
+}
+
 function help() {
   return h('div', {},
     h('details', { class: 'help' }, h('summary', {}, 'Ligar a TV LG pelo celular'),
@@ -540,4 +647,8 @@ function help() {
         h('li', {}, 'Para o link não mudar, reserve no roteador um IP fixo para este computador, a TV e o Fire.'))));
 }
 
-connect();
+// Abre direto se este celular já foi pareado; senão, mostra a tela do código.
+(async () => {
+  if ((await estadoSessao()) === 'nao') mostrarPareamento();
+  else connect();
+})();

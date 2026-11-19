@@ -10,9 +10,11 @@
   "scripts": {
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "parear": "node src/parear.mjs"
   },
   "dependencies": {
+    "node-forge": "1.4.3",
     "ws": "^8.22.2"
   }
 }

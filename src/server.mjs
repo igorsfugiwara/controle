@@ -1,8 +1,10 @@
 // Ponte: serve o controle para o celular e repassa cada toque para a TV ou o Fire Stick.
-import { createServer } from 'node:http';
+import { createServer as criarHttp } from 'node:http';
+import { createServer as criarHttps } from 'node:https';
+import { createServer as criarTcp } from 'node:net';
 import { readFile } from 'node:fs/promises';
-import { networkInterfaces } from 'node:os';
-import { extname, join, normalize } from 'node:path';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { dirname, extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { loadConfig, saveConfig, CONFIG_FILE } from './config.mjs';
@@ -12,9 +14,12 @@ import { FireTv, ADB } from './fire.mjs';
 import { NetcastTv } from './netcast.mjs';
 import { SamsungTv } from './samsung.mjs';
 import { startMdns } from './mdns.mjs';
+import { prepararCertificados } from './certificado.mjs';
+import { Portaria, lerCookie, cookieSessao, cookieApagado } from './seguranca.mjs';
+import { ipPrivado, ipsDaRede, nomeDoHost, ehLoopback } from './rede.mjs';
 
 const PORT = Number(process.env.PORT ?? 8787);
-// Nome na rede: http://controle.local:8787. CONTROLE_NOME=sala vira sala.local; vazio desliga.
+// Nome na rede: https://controle.local:8787. CONTROLE_NOME=sala vira sala.local; vazio desliga.
 const MDNS_NAME = process.env.CONTROLE_NOME ?? 'controle';
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const SUPPORTED = new Set(['lg', 'netcast', 'samsung', 'fire', 'android']);
@@ -57,7 +62,7 @@ async function runDiscovery() {
     const found = await discover();
     let changed = false;
     for (const f of found) {
-      if (!SUPPORTED.has(f.kind)) continue;
+      if (!SUPPORTED.has(f.kind) || !ipPrivado(f.ip)) continue;
       const known = config.devices.find((d) => (f.udn && d.udn === f.udn) || (d.ip === f.ip && d.kind === f.kind));
       if (known) {
         if (known.ip !== f.ip) {
@@ -94,33 +99,213 @@ async function answers(url) {
   try { return (await fetch(url, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; }
 }
 
-// ---- HTTP ----
+// ---- HTTPS, pareamento e o resto da segurança ----
+const PASTA = dirname(CONFIG_FILE);
+// A pasta tem chaves de pareamento, a chave do certificado e os celulares: só o dono abre.
+mkdirSync(PASTA, { recursive: true, mode: 0o700 });
+try { chmodSync(PASTA, 0o700); } catch { /* Windows */ }
+const portaria = new Portaria(join(PASTA, 'pareados.json'));
+
+/** Nomes pelos quais a ponte atende (e que vão no certificado). */
+function nomes() {
+  return { dns: [...(MDNS_NAME ? [`${MDNS_NAME}.local`] : []), 'localhost'], ips: [...ipsDaRede(), '127.0.0.1'] };
+}
+let certs = prepararCertificados(join(PASTA, 'https'), nomes());
+
+// Só responde a quem chegou por um nome nosso: barra "DNS rebinding" (site
+// malicioso que aponta o próprio domínio para o IP da ponte).
+function hostValido(host) {
+  const h = nomeDoHost(host);
+  const n = nomes();
+  return n.dns.includes(h) || n.ips.includes(h);
+}
+const mesmaOrigem = (req) => req.headers.origin === `https://${req.headers.host}`;
+const sessaoDaReq = (req) => portaria.sessaoDe(lerCookie(req.headers.cookie));
+const erro = (status, mensagem) => Object.assign(new Error(mensagem), { status });
+
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json',
 };
 
-const server = createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', 'http://x');
-  let path = decodeURIComponent(url.pathname);
-  if (path === '/') path = '/index.html';
-  const file = normalize(join(PUBLIC, path));
+function cabecalhosSeguros(host, { http = false } = {}) {
+  return {
+    'content-security-policy': [
+      "default-src 'self'", "script-src 'self'", "style-src 'self'",
+      "img-src 'self' data: https://*.media-amazon.com",
+      http ? `connect-src https://${host}` : `connect-src 'self' wss://${host}`,
+      "manifest-src 'self'", "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+    ].join('; '),
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'cross-origin-opener-policy': 'same-origin',
+    'cross-origin-resource-policy': 'same-origin',
+    'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()',
+  };
+}
+
+function json(res, status, corpo, extra = {}) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra });
+  res.end(JSON.stringify(corpo));
+}
+
+function lerCorpo(req, limite = 2048) {
+  return new Promise((ok, falha) => {
+    const partes = [];
+    let tamanho = 0;
+    req.on('data', (c) => {
+      tamanho += c.length;
+      if (tamanho > limite) { falha(erro(413, 'Pedido grande demais.')); req.destroy(); return; }
+      partes.push(c);
+    });
+    req.on('end', () => {
+      try { ok(JSON.parse(Buffer.concat(partes).toString('utf8') || '{}')); } catch { falha(erro(400, 'Pedido inválido.')); }
+    });
+    req.on('error', falha);
+  });
+}
+
+async function servirEstatico(res, caminho, cabecalhos) {
+  if (caminho === '/') caminho = '/index.html';
+  const file = normalize(join(PUBLIC, caminho));
   if (!file.startsWith(PUBLIC)) { res.writeHead(403).end(); return; }
   try {
     const body = await readFile(file);
-    res.writeHead(200, {
-      'content-type': TYPES[extname(file)] ?? 'application/octet-stream',
-      'cache-control': 'no-cache',
-      'x-content-type-options': 'nosniff',
-    });
+    res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-cache', ...cabecalhos });
     res.end(body);
   } catch {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('Não achei.');
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...cabecalhos }).end('Não achei.');
   }
+}
+
+function enviarAc(res) {
+  res.writeHead(200, {
+    'content-type': 'application/x-x509-ca-cert',
+    'content-disposition': 'attachment; filename="controle-ca.crt"',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(certs.acDer);
+}
+
+/** Tira um celular da lista e derruba a conexão dele na hora. */
+function derrubar(id) {
+  const ok = portaria.revogar(id);
+  for (const c of wss.clients) if (c.sessao === id) c.close(4401, 'removido');
+  return ok;
+}
+
+async function api(req, res, rota) {
+  if (rota === '/api/ping') { res.writeHead(204, { 'cache-control': 'no-store' }).end(); return; }
+  if (rota === '/api/sessao' && req.method === 'GET') {
+    const s = sessaoDaReq(req);
+    if (!s) { json(res, 200, { pareado: false }); return; }
+    // Renova o prazo do cookie a cada abertura: celular em uso nunca é deslogado.
+    json(res, 200, { pareado: true, nome: s.nome }, { 'set-cookie': cookieSessao(lerCookie(req.headers.cookie)) });
+    return;
+  }
+  if (req.method !== 'POST') throw erro(405, 'Método não aceito.');
+
+  // Código novo pelo terminal do próprio computador ("npm run parear").
+  // Sem Origin e com cabeçalho próprio: navegador nenhum consegue pedir isso por outro site.
+  if (rota === '/api/codigo') {
+    if (!ehLoopback(req.socket.remoteAddress) || req.headers.origin || req.headers['x-controle'] !== 'parear') {
+      throw erro(403, 'Só pelo próprio computador.');
+    }
+    json(res, 200, { ...portaria.novoCodigo(), impressao: certs.impressao });
+    return;
+  }
+
+  if (!mesmaOrigem(req) || !String(req.headers['content-type'] ?? '').startsWith('application/json')) throw erro(403, 'Origem não aceita.');
+  if (rota === '/api/parear') {
+    const corpo = await lerCorpo(req);
+    const { token, sessao } = portaria.parear(corpo.codigo, corpo.nome);
+    console.log(`Celular pareado: ${sessao.nome}`);
+    json(res, 200, { ok: true, nome: sessao.nome }, { 'set-cookie': cookieSessao(token) });
+    return;
+  }
+  if (rota === '/api/sair') {
+    const s = sessaoDaReq(req);
+    if (s) derrubar(s.id);
+    json(res, 200, { ok: true }, { 'set-cookie': cookieApagado() });
+    return;
+  }
+  throw erro(404, 'Não achei.');
+}
+
+async function aoPedirHttps(req, res) {
+  const host = req.headers.host;
+  if (!hostValido(host)) { res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' }).end('Endereço não reconhecido.'); return; }
+  const url = new URL(req.url ?? '/', 'https://x');
+  let caminho;
+  try { caminho = decodeURIComponent(url.pathname); } catch { res.writeHead(400).end(); return; }
+  if (caminho.startsWith('/api/')) {
+    try { await api(req, res, caminho); } catch (e) { json(res, e.status ?? 500, { erro: e.status ? e.message : 'Erro na ponte.' }); }
+    return;
+  }
+  if (caminho === '/controle-ca.crt') { enviarAc(res); return; }
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+  await servirEstatico(res, caminho, cabecalhosSeguros(host));
+}
+
+// HTTP comum só faz três coisas: entrega o certificado, mostra como instalar e
+// manda o resto para o HTTPS (o link antigo http://controle.local:8787 continua valendo).
+const LIVRES_NO_HTTP = new Set(['/entrada.js', '/style.css', '/icon.svg']);
+async function aoPedirHttp(req, res) {
+  const host = req.headers.host;
+  if (!hostValido(host)) { res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' }).end('Endereço não reconhecido.'); return; }
+  const url = new URL(req.url ?? '/', 'http://x');
+  if (url.pathname === '/controle-ca.crt') { enviarAc(res); return; }
+  const cab = cabecalhosSeguros(host, { http: true });
+  if (url.pathname === '/' || url.pathname === '/certificado') {
+    try {
+      const html = (await readFile(join(PUBLIC, 'entrada.html'), 'utf8')).replaceAll('{{IMPRESSAO}}', certs.impressao);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...cab });
+      res.end(html);
+    } catch { res.writeHead(500).end(); }
+    return;
+  }
+  if (LIVRES_NO_HTTP.has(url.pathname)) { await servirEstatico(res, url.pathname, cab); return; }
+  res.writeHead(301, { location: `https://${host}${url.pathname}${url.search}` }).end();
+}
+
+const httpsServer = criarHttps({ key: certs.key, cert: certs.cert, minVersion: 'TLSv1.2' }, aoPedirHttps);
+const httpServer = criarHttp(aoPedirHttp);
+for (const s of [httpsServer, httpServer]) { s.headersTimeout = 15_000; s.requestTimeout = 30_000; }
+// Celular que ainda não instalou o certificado recusa a conexão: é esperado, não é erro.
+httpsServer.on('tlsClientError', () => {});
+
+// HTTP e HTTPS na mesma porta: o primeiro byte de uma conexão TLS é sempre 0x16.
+const porta = criarTcp((sock) => {
+  sock.on('error', () => {});
+  sock.setTimeout(15_000, () => sock.destroy());
+  sock.once('data', (primeiro) => {
+    sock.setTimeout(0);
+    sock.pause();
+    sock.unshift(primeiro);
+    (primeiro[0] === 0x16 ? httpsServer : httpServer).emit('connection', sock);
+    process.nextTick(() => sock.resume());
+  });
 });
 
-// ---- WebSocket com o celular ----
-const wss = new WebSocketServer({ server, path: '/ws' });
+// ---- WebSocket com o celular (só pareado, só da própria página) ----
+const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+
+httpsServer.on('upgrade', (req, socket, head) => {
+  const recusar = (linha) => { socket.end(`HTTP/1.1 ${linha}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); };
+  if (new URL(req.url ?? '/', 'https://x').pathname !== '/ws') return recusar('404 Not Found');
+  if (!hostValido(req.headers.host)) return recusar('421 Misdirected Request');
+  // WebSocket não passa pelo CORS: sem esta checagem, qualquer site aberto no
+  // celular de uma visita conseguiria mandar comandos para a TV.
+  if (!mesmaOrigem(req)) return recusar('403 Forbidden');
+  const sessao = sessaoDaReq(req);
+  if (!sessao) return recusar('401 Unauthorized');
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    ws.sessao = sessao.id;
+    wss.emit('connection', ws, req);
+  });
+});
 
 function broadcastDevices() {
   const msg = JSON.stringify({ type: 'devices', devices: config.devices.map(deviceView) });
@@ -158,7 +343,7 @@ async function handle(msg) {
       const kind = String(msg.kind);
       const ip = String(msg.ip ?? '').trim();
       if (!SUPPORTED.has(kind)) throw new Error('Por enquanto: TV LG, TV Samsung, Fire Stick ou Android com ADB.');
-      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) throw new Error('IP inválido');
+      if (!ipPrivado(ip)) throw new Error('IP inválido (precisa ser da rede de casa, ex.: 192.168.x.x)');
       if (config.devices.some((d) => d.ip === ip && d.kind === kind)) throw new Error('Esse aparelho já está na lista');
       const device = { id: `${kind}-${ip.replace(/\./g, '')}`, kind, name: KIND_NAME[kind], ip };
       config.devices.push(device);
@@ -217,13 +402,35 @@ async function handle(msg) {
   }
 }
 
+/** Pedidos sobre os próprios celulares pareados. */
+function seguranca(msg, ws) {
+  switch (msg.op) {
+    case 'sessoes': return portaria.lista().map((s) => ({ ...s, atual: s.id === ws.sessao }));
+    case 'codigo': return portaria.novoCodigo();
+    case 'revogar': {
+      if (!derrubar(String(msg.sessao ?? ''))) throw new Error('Celular não encontrado');
+      return;
+    }
+    default: return undefined;
+  }
+}
+const OPS_SEGURANCA = new Set(['sessoes', 'codigo', 'revogar']);
+
 wss.on('connection', (ws) => {
   ws.send(JSON.stringify({ type: 'devices', devices: config.devices.map(deviceView) }));
+  // Freio: segurar uma tecla manda ~10 por segundo; mais de 40 é abuso.
+  let janela = 0, contagem = 0;
   ws.on('message', async (raw) => {
+    const agora = Date.now();
+    if (agora - janela > 1000) { janela = agora; contagem = 0; }
+    if (++contagem > 40) return;
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    // Celular removido enquanto estava conectado não manda mais nada.
+    if (!portaria.sessoes.some((s) => s.id === ws.sessao)) { ws.close(4401, 'removido'); return; }
     try {
-      const data = await handle(msg);
+      const data = OPS_SEGURANCA.has(msg.op) ? seguranca(msg, ws) : await handle(msg);
       if (msg.id) ws.send(JSON.stringify({ type: 'reply', id: msg.id, ok: true, data: data ?? null }));
     } catch (e) {
       if (msg.id) ws.send(JSON.stringify({ type: 'reply', id: msg.id, ok: false, error: e.message }));
@@ -235,19 +442,31 @@ wss.on('connection', (ws) => {
 for (const device of config.devices) if (SUPPORTED.has(device.kind)) makeDriver(device);
 
 let stopMdns = () => {};
-server.listen(PORT, '0.0.0.0', () => {
-  const ips = Object.values(networkInterfaces()).flat()
-    .filter((n) => n && n.family === 'IPv4' && !n.internal && !n.address.startsWith('192.168.122.'))
-    .map((n) => n.address);
-  console.log(`Controle no ar: ${ips.map((ip) => `http://${ip}:${PORT}`).join('  ')}`);
+porta.listen(PORT, '0.0.0.0', () => {
+  console.log(`Controle no ar: ${ipsDaRede().map((ip) => `https://${ip}:${PORT}`).join('  ')}`);
   if (MDNS_NAME) {
     const mdns = startMdns(MDNS_NAME);
-    console.log(`Também em: http://${mdns.name}:${PORT}`);
+    console.log(`Também em: https://${mdns.name}:${PORT}`);
     stopMdns = mdns.stop;
   }
-  console.log(`Aparelhos salvos em ${CONFIG_FILE}; adb: ${ADB}`);
+  console.log(`Celular novo: abra http://${MDNS_NAME ? `${MDNS_NAME}.local` : ipsDaRede()[0]}:${PORT} para instalar o certificado`);
+  console.log('e rode "npm run parear" aqui no computador para pegar o código.');
+  console.log(`Impressão digital do certificado: ${certs.impressao}`);
+  console.log(`Celulares pareados: ${portaria.sessoes.length}. Aparelhos salvos em ${CONFIG_FILE}; adb: ${ADB}`);
   runDiscovery().catch(() => {});
 });
+
+// IP do computador mudou ou o certificado está para vencer: refaz sem reiniciar.
+setInterval(() => {
+  try {
+    const novo = prepararCertificados(join(PASTA, 'https'), nomes());
+    if (novo.renovado) {
+      certs = novo;
+      httpsServer.setSecureContext({ key: novo.key, cert: novo.cert, minVersion: 'TLSv1.2' });
+      console.log('Certificado do HTTPS refeito (IP novo ou perto de vencer).');
+    }
+  } catch (e) { console.error('Não consegui refazer o certificado:', e.message); }
+}, 5 * 60_000);
 
 // Procura de novo a cada 30 s: acha a TV quando ela é ligada e segue quem trocou de IP.
 setInterval(() => { runDiscovery().catch(() => {}); }, 30_000);
@@ -256,7 +475,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     for (const d of drivers.values()) d.stop();
     stopMdns();
-    server.close();
+    porta.close();
     process.exit(0);
   });
 }

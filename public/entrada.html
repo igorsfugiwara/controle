@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0e0e10">
+  <title>Controle — conexão segura</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="entrada">
+  <main class="pair" id="checando">
+    <h1 class="pair__title">Controle</h1>
+    <p class="pair__text">Abrindo a conexão segura…</p>
+  </main>
+
+  <main class="pair" id="instalar" hidden>
+    <h1 class="pair__title">Falta um passo (uma vez só)</h1>
+    <p class="pair__text">
+      O controle agora só funciona por conexão segura (HTTPS). Para este aparelho confiar no
+      computador da ponte, instale o certificado dele. É de uso só da sua casa: ele não serve
+      para nenhum site da internet.
+    </p>
+    <a class="btn btn--primary btn--link" href="/controle-ca.crt" download="controle-ca.crt">1. Baixar o certificado</a>
+
+    <details class="help" id="passos-android">
+      <summary>2. Instalar no Android</summary>
+      <ol>
+        <li>Abra <b>Configurações</b> e pesquise por <b>“certificado”</b>.</li>
+        <li>Toque em <b>Instalar um certificado</b> (ou “Instalar do armazenamento”) → <b>Certificado de CA</b> → <b>Instalar mesmo assim</b>.</li>
+        <li>Escolha <b>controle-ca.crt</b> em Downloads. Se pedir, confirme com o desbloqueio da tela.</li>
+      </ol>
+    </details>
+    <details class="help" id="passos-iphone">
+      <summary>2. Instalar no iPhone / iPad</summary>
+      <ol>
+        <li>Abra este endereço no <b>Safari</b> e baixe o certificado → <b>Permitir</b>.</li>
+        <li><b>Ajustes</b> → <b>Perfil Baixado</b> (logo no topo) → <b>Instalar</b>.</li>
+        <li><b>Ajustes</b> → <b>Geral</b> → <b>Sobre</b> → <b>Ajustes de Confiança de Certificados</b> → ative o “Controle da casa”.</li>
+      </ol>
+    </details>
+    <details class="help" id="passos-pc">
+      <summary>2. Instalar no computador</summary>
+      <ol>
+        <li><b>Windows:</b> abra o arquivo → <b>Instalar certificado</b> → Usuário atual → “Colocar todos os certificados no repositório a seguir” → <b>Autoridades de Certificação Raiz Confiáveis</b>.</li>
+        <li><b>Mac:</b> abra o arquivo (vai para o Acesso às Chaves) → clique duas vezes nele → Confiar → <b>Sempre confiar</b>.</li>
+        <li>Feche e abra o navegador de novo.</li>
+      </ol>
+    </details>
+
+    <a class="btn btn--link" id="abrir" href="/">3. Abrir o controle</a>
+
+    <p class="pair__text pair__small">
+      Impressão digital (SHA-256) — confira se é a mesma que o comando <code>npm run parear</code> mostra no computador:<br>
+      <code class="fingerprint">{{IMPRESSAO}}</code>
+    </p>
+  </main>
+  <script src="/entrada.js"></script>
+</body>
+</html>
