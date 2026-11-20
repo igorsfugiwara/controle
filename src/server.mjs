@@ -221,7 +221,7 @@ async function api(req, res, rota) {
   if (rota === '/api/parear') {
     const corpo = await lerCorpo(req);
     const { token, sessao } = portaria.parear(corpo.codigo, corpo.nome);
-    console.log(`Celular pareado: ${sessao.nome}`);
+    console.log(`[${String(req.socket.remoteAddress).replace(/^::ffff:/, '')}] Celular pareado: ${sessao.nome}`);
     json(res, 200, { ok: true, nome: sessao.nome }, { 'set-cookie': cookieSessao(token) });
     return;
   }
@@ -236,12 +236,15 @@ async function api(req, res, rota) {
 
 async function aoPedirHttps(req, res) {
   const host = req.headers.host;
-  if (!hostValido(host)) { res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' }).end('Endereço não reconhecido.'); return; }
+  if (!hostValido(host)) { nota(req.socket.remoteAddress, `usou um endereço que a ponte não reconhece: ${String(host).slice(0, 60)}`); res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' }).end('Endereço não reconhecido.'); return; }
   const url = new URL(req.url ?? '/', 'https://x');
   let caminho;
   try { caminho = decodeURIComponent(url.pathname); } catch { res.writeHead(400).end(); return; }
   if (caminho.startsWith('/api/')) {
-    try { await api(req, res, caminho); } catch (e) { json(res, e.status ?? 500, { erro: e.status ? e.message : 'Erro na ponte.' }); }
+    try { await api(req, res, caminho); } catch (e) {
+      if (caminho === '/api/parear') nota(req.socket.remoteAddress, `pareamento recusado: ${e.message}`);
+      json(res, e.status ?? 500, { erro: e.status ? e.message : 'Erro na ponte.' });
+    }
     return;
   }
   if (caminho === '/controle-ca.crt') { enviarAc(res); return; }
@@ -251,14 +254,27 @@ async function aoPedirHttps(req, res) {
 
 // HTTP comum só faz três coisas: entrega o certificado, mostra como instalar e
 // manda o resto para o HTTPS (o link antigo http://controle.local:8787 continua valendo).
+// Diário do pareamento: mostra em que passo cada aparelho parou (sem repetir a mesma linha toda hora).
+const ultimaNota = new Map();
+function nota(ip, texto) {
+  const quem = String(ip ?? '?').replace(/^::ffff:/, '');
+  const chave = `${quem} ${texto}`;
+  const agora = Date.now();
+  if (agora - (ultimaNota.get(chave) ?? 0) < 60_000) return;
+  ultimaNota.set(chave, agora);
+  if (ultimaNota.size > 500) ultimaNota.clear();
+  console.log(`[${quem}] ${texto}`);
+}
+
 const LIVRES_NO_HTTP = new Set(['/entrada.js', '/style.css', '/icon.svg']);
 async function aoPedirHttp(req, res) {
   const host = req.headers.host;
-  if (!hostValido(host)) { res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' }).end('Endereço não reconhecido.'); return; }
+  if (!hostValido(host)) { nota(req.socket.remoteAddress, `usou um endereço que a ponte não reconhece: ${String(host).slice(0, 60)}`); res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' }).end('Endereço não reconhecido.'); return; }
   const url = new URL(req.url ?? '/', 'http://x');
-  if (url.pathname === '/controle-ca.crt') { enviarAc(res); return; }
+  if (url.pathname === '/controle-ca.crt') { nota(req.socket.remoteAddress, 'baixou o certificado'); enviarAc(res); return; }
   const cab = cabecalhosSeguros(host, { http: true });
   if (url.pathname === '/' || url.pathname === '/certificado') {
+    nota(req.socket.remoteAddress, 'abriu a página de entrada (HTTP)');
     try {
       const html = (await readFile(join(PUBLIC, 'entrada.html'), 'utf8')).replaceAll('{{IMPRESSAO}}', certs.impressao);
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...cab });
@@ -274,7 +290,10 @@ const httpsServer = criarHttps({ key: certs.key, cert: certs.cert, minVersion: '
 const httpServer = criarHttp(aoPedirHttp);
 for (const s of [httpsServer, httpServer]) { s.headersTimeout = 15_000; s.requestTimeout = 30_000; }
 // Celular que ainda não instalou o certificado recusa a conexão: é esperado, não é erro.
-httpsServer.on('tlsClientError', () => {});
+httpsServer.on('tlsClientError', (e, sock) => {
+  const motivo = /unknown ca|bad certificate|certificate unknown/i.test(e.message) ? 'recusou o certificado (ainda não instalado ou não confiado)' : `falhou no HTTPS: ${e.code ?? e.message}`;
+  nota(sock?.remoteAddress, motivo);
+});
 
 // HTTP e HTTPS na mesma porta: o primeiro byte de uma conexão TLS é sempre 0x16.
 const porta = criarTcp((sock) => {
