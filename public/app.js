@@ -17,24 +17,47 @@ const store = {
 };
 
 // ---------- conexão com a ponte ----------
+// O celular derruba a conexão quando a tela apaga ou o app vai para o fundo, e às vezes
+// nem avisa: a conexão parece aberta, mas está morta. Por isso, ao voltar para a tela,
+// o controle confere na hora se ela responde e, se não, abre outra sem esperar.
 let ws = null;
 let seq = 0;
 const waiting = new Map();
+const pendentes = []; // toques feitos enquanto a conexão voltava
 let devices = [];
 let selectedId = store.get('controle.aparelho');
+let tentativas = 0;
+let religar = null;
+let avisoSemConexao = null;
+const PENDENTE_MS = 4000; // toque guardado por mais que isso não vale mais
 
 function connect() {
-  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-  ws.onopen = () => { $('#conn').hidden = true; };
-  ws.onclose = async (ev) => {
-    $('#conn').hidden = false;
-    for (const w of waiting.values()) w.reject(new Error('Sem conexão com o computador'));
-    waiting.clear();
+  clearTimeout(religar);
+  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  ws = sock;
+  // Conexão que não abre em 4 s (Wi-Fi do celular ainda voltando): tenta outra.
+  const prazo = setTimeout(() => { if (ws === sock && sock.readyState === WebSocket.CONNECTING) trocarSocket(); }, 4000);
+  sock.onopen = () => {
+    clearTimeout(prazo);
+    tentativas = 0;
+    clearTimeout(avisoSemConexao);
+    $('#conn').hidden = true;
+    esvaziarPendentes();
+    aquecer();
+  };
+  sock.onclose = async (ev) => {
+    clearTimeout(prazo);
+    if (ws !== sock) return; // já foi trocada por outra
+    ws = null;
+    falharEsperas();
     // Recusado ou removido: volta para a tela de parear em vez de insistir.
     if (ev.code === 4401 || (await estadoSessao()) === 'nao') { mostrarPareamento(ev.code === 4401 ? 'Este celular foi removido. Peça um código novo.' : ''); return; }
-    setTimeout(connect, 1500);
+    // O aviso só aparece se a volta demorar; a primeira tentativa é quase imediata.
+    clearTimeout(avisoSemConexao);
+    avisoSemConexao = setTimeout(() => { if (!ws || ws.readyState !== WebSocket.OPEN) $('#conn').hidden = false; }, 1200);
+    religar = setTimeout(connect, [150, 700, 1500][tentativas++] ?? 3000);
   };
-  ws.onmessage = (ev) => {
+  sock.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === 'devices') { devices = msg.devices; render(); }
     if (msg.type === 'reply') {
@@ -46,17 +69,89 @@ function connect() {
   };
 }
 
-function call(payload, { quiet = false } = {}) {
-  if (!ws || ws.readyState !== 1) {
-    if (!quiet) toast('Sem conexão com o computador');
-    return Promise.reject(new Error('offline'));
+function falharEsperas() {
+  for (const w of waiting.values()) w.reject(new Error('Sem conexão com o computador'));
+  waiting.clear();
+}
+
+/** Larga a conexão velha (talvez morta) sem esperar ela fechar e abre outra. */
+function trocarSocket() {
+  const velho = ws;
+  ws = null;
+  if (velho) {
+    velho.onopen = velho.onclose = velho.onmessage = null;
+    try { velho.close(); } catch {}
   }
+  falharEsperas();
+  connect();
+}
+
+let conferindo = false;
+/** Chamado quando o celular volta para a tela: confere em 1,5 s se a conexão responde. */
+async function garantirConexao() {
+  if (document.body.classList.contains('sem-par')) return;
+  if (!ws) { connect(); return; }
+  if (ws.readyState === WebSocket.CONNECTING) return;
+  if (ws.readyState !== WebSocket.OPEN) { trocarSocket(); return; }
+  if (conferindo) return;
+  // Enquanto confere, os toques esperam aqui em vez de irem para uma conexão talvez morta.
+  conferindo = true;
+  let viva = false;
+  try { await enviar({ op: 'ping' }, 1200); viva = true; } catch { /* abaixo */ }
+  conferindo = false;
+  if (viva) esvaziarPendentes(); else trocarSocket();
+}
+
+/** Pede à ponte para acordar o aparelho escolhido antes do toque. */
+function aquecer() {
+  const d = selected();
+  if (!d || !ws || ws.readyState !== WebSocket.OPEN) return;
+  call({ op: 'aquecer', device: d.id }, { quiet: true, prazo: 3000 }).catch((e) => { if (e.message === 'Sem resposta') trocarSocket(); });
+}
+
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { garantirConexao(); aquecer(); } });
+window.addEventListener('pageshow', garantirConexao);
+window.addEventListener('online', garantirConexao);
+window.addEventListener('focus', garantirConexao);
+// Enquanto o controle está na tela, mantém o aparelho acordado e a conexão conferida.
+setInterval(() => { if (document.visibilityState === 'visible') aquecer(); }, 20_000);
+
+function enviar(payload, prazo) {
   const id = ++seq;
   ws.send(JSON.stringify({ id, ...payload }));
   return new Promise((resolve, reject) => {
     waiting.set(id, { resolve, reject });
-    setTimeout(() => { if (waiting.delete(id)) reject(new Error('Sem resposta')); }, 12000);
-  }).catch((e) => { if (!quiet && e.message !== 'offline') toast(e.message); throw e; });
+    setTimeout(() => { if (waiting.delete(id)) reject(new Error('Sem resposta')); }, prazo);
+  });
+}
+
+/** Toque feito com a conexão caída: espera ela voltar (até 4 s) em vez de se perder. */
+function guardarParaDepois(payload) {
+  garantirConexao();
+  return new Promise((resolve, reject) => {
+    if (pendentes.length >= 6) pendentes.shift().reject(new Error('Sem conexão com o computador'));
+    const p = { payload, resolve, reject };
+    pendentes.push(p);
+    setTimeout(() => {
+      const i = pendentes.indexOf(p);
+      if (i >= 0) { pendentes.splice(i, 1); reject(new Error('Sem conexão com o computador')); }
+    }, PENDENTE_MS);
+  });
+}
+function esvaziarPendentes() {
+  for (const p of pendentes.splice(0)) enviar(p.payload, 12000).then(p.resolve, p.reject);
+}
+
+function call(payload, { quiet = false, prazo = 12000, guardar = false } = {}) {
+  let pedido;
+  if (guardar && conferindo) pedido = guardarParaDepois(payload);
+  else if (ws && ws.readyState === WebSocket.OPEN) pedido = enviar(payload, prazo);
+  else if (guardar) pedido = guardarParaDepois(payload);
+  else {
+    if (!quiet) toast('Sem conexão com o computador');
+    return Promise.reject(new Error('offline'));
+  }
+  return pedido.catch((e) => { if (!quiet && e.message !== 'offline') toast(e.message); throw e; });
 }
 
 const run = (device, action, args) => call({ device, action, args }).catch(() => {});
@@ -163,7 +258,7 @@ function renderMain() {
   const tabs = $('#tabs');
   tabs.replaceChildren(...devices.map((d) => h('button', {
     class: 'tab', role: 'tab', 'aria-selected': String(d.id === selectedId),
-    onclick: () => { selectedId = d.id; store.set('controle.aparelho', d.id); buzz(); render(); },
+    onclick: () => { selectedId = d.id; store.set('controle.aparelho', d.id); buzz(); render(); aquecer(); },
   }, h('span', { class: `dot dot--${d.state}` }), d.name)));
 
   const stage = $('#stage');
@@ -210,6 +305,8 @@ function updateStatus(cur) {
   for (const el of remote.querySelectorAll('[data-adb]')) el.hidden = cur.kind === 'fire' && cur.mode === 'pin';
   for (const el of remote.querySelectorAll('[data-webos]')) el.hidden = cur.kind === 'netcast';
   for (const el of remote.querySelectorAll('[data-action="screenOff"]')) el.hidden = cur.kind === 'samsung';
+  // Fileira sem nenhum botão visível (ex.: Fire pelo PIN, sem guia, busca e legendas) some.
+  for (const row of remote.querySelectorAll('.row')) row.hidden = ![...row.children].some((b) => !b.hidden);
 
   if (usesFireApps(cur) && cur.state === 'conectada' && appsLoadedFor !== cur.id) loadFireApps(cur);
 }
@@ -275,15 +372,58 @@ function pairBox(d) {
     h('div', { class: 'notice__actions' }, start), step2);
 }
 
+// ---------- aviso do botão apertado ----------
+// Uma etiqueta no alto da tela diz o que foi apertado ("↑ Cima") e se chegou ao aparelho:
+// ✓ chegou, ✗ não chegou, e um aviso quando o toque está esperando a conexão voltar.
+const NOMES = {
+  up: 'Cima', UP: 'Cima', down: 'Baixo', DOWN: 'Baixo', left: 'Esquerda', LEFT: 'Esquerda', right: 'Direita', RIGHT: 'Direita',
+  select: 'OK', ENTER: 'OK', enter: 'OK', back: 'Voltar', BACK: 'Voltar', home: 'Início', HOME: 'Início', menu: 'Menu', EXIT: 'Sair',
+  power: 'Liga/desliga', playPause: 'Play/pausa', PLAY: 'Play', PAUSE: 'Pausa', rewind: 'Retroceder', REWIND: 'Retroceder',
+  fastForward: 'Avançar', FASTFORWARD: 'Avançar', volumeUp: 'Volume +', volumeDown: 'Volume −', mute: 'Mudo',
+  channelUp: 'Canal +', channelDown: 'Canal −', screenOff: 'Apagar a tela', settings: 'Configurações', QMENU: 'Ajustes rápidos',
+  guide: 'Guia', GUIDE: 'Guia', search: 'Buscar', captions: 'Legendas', INFO: 'Informações',
+  RED: 'Vermelho', GREEN: 'Verde', YELLOW: 'Amarelo', BLUE: 'Azul', DASH: '–', LIST: 'Lista',
+};
+const SETA = { Cima: '↑', Baixo: '↓', Esquerda: '←', Direita: '→' };
+const apertou = { timer: null, nome: '', vezes: 0, quando: 0, seq: 0 };
+
+function nomeDoBotao(btn, long) {
+  if (long && btn.dataset.longKey === 'home') return 'Menu rápido';
+  const k = btn.dataset.key ?? btn.dataset.action;
+  return NOMES[k] ?? (/^\d$/.test(k ?? '') ? k : (btn.getAttribute('aria-label') ?? k ?? '').replace(/\s*\(.*\)$/, ''));
+}
+
+function mostrarApertou(nome) {
+  const el = $('#apertou');
+  const agora = Date.now();
+  apertou.vezes = nome === apertou.nome && agora - apertou.quando < 1200 ? apertou.vezes + 1 : 1;
+  apertou.nome = nome;
+  apertou.quando = agora;
+  const meu = ++apertou.seq;
+  $('.apertou__txt', el).textContent = `${SETA[nome] ? `${SETA[nome]}  ` : ''}${nome}${apertou.vezes > 1 ? `  ×${apertou.vezes}` : ''}`;
+  el.dataset.estado = 'indo';
+  el.classList.add('is-on');
+  const esconder = (ms) => { clearTimeout(apertou.timer); apertou.timer = setTimeout(() => el.classList.remove('is-on'), ms); };
+  esconder(5000); // se nunca vier resposta
+  const vale = () => meu === apertou.seq;
+  return {
+    esperando() { if (vale()) el.dataset.estado = 'esperando'; },
+    chegou(r) { if (vale()) { el.dataset.estado = r?.pulada ? 'pulada' : 'ok'; esconder(900); } },
+    falhou() { if (vale()) { el.dataset.estado = 'erro'; esconder(1800); } },
+  };
+}
+
 // ---------- botões ----------
 function bindRemote(root, dev) {
   const send = (btn, long = false) => {
     const d = devices.find((x) => x.id === dev.id) ?? dev;
-    if (btn.dataset.key) {
-      run(d.id, 'key', { key: btn.dataset.key, long });
-    } else if (btn.dataset.action) {
-      run(d.id, btn.dataset.action);
-    }
+    const payload = btn.dataset.key
+      ? { device: d.id, action: 'key', args: { key: btn.dataset.key, long } }
+      : btn.dataset.action ? { device: d.id, action: btn.dataset.action } : null;
+    if (!payload) return;
+    const marca = mostrarApertou(nomeDoBotao(btn, long));
+    if (!ws || ws.readyState !== WebSocket.OPEN) marca.esperando();
+    call(payload, { guardar: true }).then(marca.chegou, marca.falhou);
   };
 
   for (const btn of root.querySelectorAll('[data-key], [data-action]')) {
@@ -328,11 +468,27 @@ function bindRemote(root, dev) {
 let appsLoadedFor = null;
 let fireApps = [];
 
+// Os apps mais abertos neste celular vão para a fila de atalhos do controle.
+const USO_APPS = 'controle.usoApps';
+const usoApps = () => { try { return JSON.parse(store.get(USO_APPS) || '{}'); } catch { return {}; } };
+function contarUso(devId, appId) {
+  const uso = usoApps();
+  const k = `${devId}:${appId}`;
+  uso[k] = (uso[k] ?? 0) + 1;
+  store.set(USO_APPS, JSON.stringify(uso));
+}
+
 function appButton(dev, a, after) {
   const btn = h('button', {
     class: `app${a.icon ? ' app--icon' : ''}${/#fff|#ff[ef]/i.test(a.color ?? '') ? ' app--light' : ''}`,
     style: { '--app': a.color ?? '#3a3a42' }, 'aria-label': a.title, title: a.title,
-    onclick: () => { buzz(); run(dev.id, 'launch', { id: a.id }); after?.(); },
+    onclick: () => {
+      buzz();
+      contarUso(dev.id, a.id);
+      const marca = mostrarApertou(a.title);
+      call({ device: dev.id, action: 'launch', args: { id: a.id } }, { guardar: true }).then(marca.chegou, marca.falhou);
+      after?.();
+    },
   });
   if (a.icon) {
     const img = h('img', { src: a.icon, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' });
@@ -352,9 +508,14 @@ async function loadFireApps(dev) {
   try {
     const apps = await call({ device: dev.id, action: 'apps' }, { quiet: true });
     fireApps = apps;
-    const more = $('[data-sheet="fireApps"]');
-    if (more) more.hidden = apps.length <= 6;
-    box.replaceChildren(...apps.slice(0, 6).map((a) => appButton(dev, a)));
+    // Uma fileira só: os três mais usados neste celular e o botão de todos os apps.
+    const uso = usoApps();
+    const vezes = (a) => uso[`${dev.id}:${a.id}`] ?? 0;
+    const atalhos = [...apps].sort((a, b) => vezes(b) - vezes(a)).slice(0, apps.length > 4 ? 3 : 4);
+    const todos = h('button', { class: 'app app--todos', 'aria-label': 'Todos os apps', onclick: () => { buzz(); openFireApps(dev); } });
+    todos.innerHTML = '<svg viewBox="0 0 24 24"><use href="#i-apps"/></svg><span>Todos</span>';
+    box.replaceChildren(...atalhos.map((a) => appButton(dev, a)), ...(apps.length > 4 ? [todos] : []));
+    box.classList.toggle('apps--icones', apps.some((a) => a.icon));
   } catch { appsLoadedFor = null; }
 }
 
@@ -431,21 +592,99 @@ async function openLgApps(dev) {
 }
 
 function openNumbers(dev) {
-  const key = (k, label = k) => h('button', { class: 'key', onclick: () => { buzz(); run(dev.id, 'key', { key: k }); } }, label);
+  const key = (k, label = k) => h('button', { class: 'key', onclick: () => {
+    buzz();
+    const marca = mostrarApertou(label);
+    call({ device: dev.id, action: 'key', args: { key: k } }, { guardar: true }).then(marca.chegou, marca.falhou);
+  } }, label);
   showSheet('Números', h('div', { class: 'numpad' },
     ...'123456789'.split('').map((n) => key(n)), key('DASH', '–'), key('0'), key('LIST', 'Lista')));
 }
 
+const Reconhecedor = window.SpeechRecognition || window.webkitSpeechRecognition;
+
 function openKeyboard(dev) {
-  const input = h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'send', placeholder: 'Digite aqui; vai direto para a TV' });
+  const input = h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'send', placeholder: 'Digite ou toque no microfone' });
   let last = '';
   // Fire pelo PIN e Samsung recebem o texto inteiro de uma vez; os outros, letra por letra.
   const live = dev.kind !== 'samsung' && !(dev.kind === 'fire' && (devices.find((x) => x.id === dev.id) ?? dev).mode === 'pin');
   const submit = () => {
     if (live) run(dev.id, 'enter');
-    else if (input.value) run(dev.id, 'text', { text: input.value });
+    else if (input.value) {
+      const marca = mostrarApertou(`“${input.value.slice(0, 24)}${input.value.length > 24 ? '…' : ''}”`);
+      call({ device: dev.id, action: 'text', args: { text: input.value } }, { guardar: true }).then(marca.chegou, marca.falhou);
+    }
     input.value = ''; last = '';
   };
+
+  // Fire e projetor: mostra se o campo de texto da TV está aberto (só aí o texto entra).
+  const situacao = h('p', { class: 'kbd__tv', hidden: true });
+  let olhando = null;
+  if (usesFireApps(dev)) {
+    const olhar = async () => {
+      let r;
+      try { r = await call({ device: dev.id, action: 'teclado' }, { quiet: true, prazo: 4000 }); } catch { return; }
+      if (!r) return;
+      situacao.hidden = false;
+      situacao.dataset.aberto = String(r.aberto || Boolean(r.teclas));
+      if (r.teclas) {
+        situacao.textContent = r.aberto ? '✓ Campo de texto aberto na TV' : 'O texto vai como teclas: funciona também no Netflix e no Disney+, com a busca aberta na TV.';
+      } else if (r.aberto) {
+        situacao.textContent = r.texto ? `✓ Campo aberto na TV. Lá está: “${r.texto}”` : '✓ Campo de texto aberto na TV: pode escrever.';
+      } else {
+        situacao.textContent = 'O campo de texto da TV está fechado. Abra a busca na TV antes. Netflix e Disney+ desenham um teclado próprio, que não recebe texto do celular por este canal: neles, use as setas.';
+      }
+    };
+    olhar();
+    olhando = setInterval(olhar, 1500);
+  }
+
+  // Ditado: o reconhecimento de voz do celular escreve no campo; ao terminar, o texto vai para a TV.
+  let ouvindo = null;
+  const ouvido = h('p', { class: 'kbd__ouvindo', hidden: true });
+  const mic = Reconhecedor ? h('button', { class: 'mic', type: 'button', 'aria-label': 'Falar em vez de digitar' }) : null;
+  if (mic) {
+    mic.innerHTML = '<svg viewBox="0 0 24 24"><use href="#i-mic"/></svg>';
+    mic.addEventListener('click', () => {
+      buzz();
+      if (ouvindo) { ouvindo.stop(); return; }
+      const r = new Reconhecedor();
+      r.lang = 'pt-BR';
+      r.interimResults = true;
+      r.continuous = false;
+      r.maxAlternatives = 1;
+      let final = '';
+      r.onresult = (e) => {
+        let parcial = '';
+        final = '';
+        for (const res of e.results) { if (res.isFinal) final += res[0].transcript; else parcial += res[0].transcript; }
+        ouvido.textContent = `${final}${parcial}` || 'Ouvindo…';
+      };
+      r.onerror = (e) => {
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') toast('O celular não deixou usar o microfone. Libere nas permissões do navegador.');
+        else if (e.error === 'no-speech') toast('Não ouvi nada. Toque no microfone e fale.');
+        else if (e.error !== 'aborted') toast('Não deu para ouvir agora. Tente de novo.');
+      };
+      r.onend = () => {
+        ouvindo = null;
+        mic.classList.remove('is-on');
+        ouvido.hidden = true;
+        const dito = final.trim();
+        if (!dito) return;
+        input.value = `${input.value.replace(/\s*$/, input.value ? ' ' : '')}${dito}`;
+        // Letra por letra (ADB, webOS): o próprio campo manda; pelo PIN e na Samsung, vai inteiro.
+        if (live) input.dispatchEvent(new Event('input'));
+        else submit();
+      };
+      try {
+        r.start();
+        ouvindo = r;
+        mic.classList.add('is-on');
+        ouvido.hidden = false;
+        ouvido.textContent = 'Ouvindo… fale o que quer escrever';
+      } catch { toast('Não deu para abrir o microfone.'); }
+    });
+  }
   input.addEventListener('input', () => {
     if (!live) return;
     const v = input.value;
@@ -461,12 +700,15 @@ function openKeyboard(dev) {
     if (e.key === 'Enter') { e.preventDefault(); submit(); }
   });
   showSheet('Teclado', h('div', { class: 'kbd' },
-    input,
+    situacao,
+    h('div', { class: 'kbd__campo' }, input, mic),
+    ouvido,
     h('div', { class: 'kbd__row' },
       h('button', { class: 'btn', onclick: () => { run(dev.id, 'backspace', { count: 1 }); input.value = input.value.slice(0, -1); last = input.value; } }, 'Apagar'),
       h('button', { class: 'btn', onclick: () => { input.value = ''; last = ''; input.focus(); } }, 'Limpar campo'),
       h('button', { class: 'btn btn--primary', onclick: submit }, live ? 'Enter' : 'Enviar')),
-    h('p', { class: 'hint' }, live ? 'Abra antes o campo de busca ou de senha na TV. Cada letra vai na hora.' : 'Abra antes o campo de busca na TV, escreva aqui e toque em Enviar.')));
+    h('p', { class: 'hint' }, live ? 'Abra antes o campo de busca ou de senha na TV. Cada letra vai na hora.' : 'Abra antes o campo de busca na TV, escreva (ou fale) aqui e toque em Enviar.')));
+  sheetCleanup = () => { clearInterval(olhando); ouvindo?.abort(); };
   setTimeout(() => input.focus(), 50);
 }
 

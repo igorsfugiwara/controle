@@ -38,13 +38,16 @@
   </section>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <!-- o que foi apertado e se chegou (✓) ou não (✗) -->
+  <div class="apertou" id="apertou" aria-hidden="true"><span class="apertou__txt"></span><span class="apertou__st"></span></div>
 
   <template id="tpl-fire">
     <div class="remote remote--fire">
       <div class="row row--top">
         <button class="key key--power" data-key="power" aria-label="Liga/desliga o Fire"><svg viewBox="0 0 24 24"><use href="#i-power"/></svg></button>
-        <button class="key key--voice" data-sheet="keyboard" aria-label="Digitar"><svg viewBox="0 0 24 24"><use href="#i-keyboard"/></svg></button>
+        <button class="key key--small" data-sheet="inputs" data-needs="lg" aria-label="Entradas da TV"><svg viewBox="0 0 24 24"><use href="#i-input"/></svg></button>
         <button class="key key--small" data-adb data-key="settings" aria-label="Configurações"><svg viewBox="0 0 24 24"><use href="#i-gear"/></svg></button>
+        <button class="key key--voice" data-sheet="keyboard" aria-label="Digitar"><svg viewBox="0 0 24 24"><use href="#i-keyboard"/></svg></button>
       </div>
 
       <div class="dpad" aria-label="Direcional">
@@ -76,12 +79,10 @@
       <div class="row row--extra">
         <button class="key key--small" data-adb data-key="guide" aria-label="Guia ao vivo"><svg viewBox="0 0 24 24"><use href="#i-guide"/></svg></button>
         <button class="key key--small" data-adb data-key="search" aria-label="Buscar"><svg viewBox="0 0 24 24"><use href="#i-search"/></svg></button>
-        <button class="key key--small" data-sheet="inputs" data-needs="lg" aria-label="Entradas da TV"><svg viewBox="0 0 24 24"><use href="#i-input"/></svg></button>
         <button class="key key--small" data-adb data-key="captions" aria-label="Legendas"><svg viewBox="0 0 24 24"><use href="#i-cc"/></svg></button>
       </div>
 
       <div class="apps" data-apps></div>
-      <button class="btn btn--sm" data-sheet="fireApps" hidden>Todos os apps</button>
     </div>
   </template>
 
@@ -177,6 +178,7 @@
       <symbol id="i-screenoff" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 20h8M4 3l16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
       <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="i-exitfull" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
       <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     </defs>
   </svg>

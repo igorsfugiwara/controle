@@ -141,7 +141,9 @@ function cabecalhosSeguros(host, { http = false } = {}) {
     'referrer-policy': 'no-referrer',
     'cross-origin-opener-policy': 'same-origin',
     'cross-origin-resource-policy': 'same-origin',
-    'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()',
+    // Microfone só para a própria página: o ditado do teclado. Quem transcreve é o
+    // reconhecimento de voz do próprio celular; o áudio não passa pela ponte.
+    'permissions-policy': 'camera=(), microphone=(self), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()',
   };
 }
 
@@ -352,6 +354,19 @@ function rememberIcons(apps) {
   return apps;
 }
 
+// Toque que demorou para chegar fica no diário (journalctl --user -u controle), uma linha
+// por aparelho a cada 30 s no máximo: é o rastro para saber de onde vem a demora.
+const ACOES_DE_TECLA = new Set(['power', 'volumeUp', 'volumeDown', 'mute', 'channelUp', 'channelDown', 'enter', 'screenOff']);
+const DEMORA_MS = 700;
+const ultimaDemora = new Map();
+function anotarDemora(device, tecla, ms) {
+  if (ms < DEMORA_MS) return;
+  const agora = Date.now();
+  if (agora - (ultimaDemora.get(device.id) ?? 0) < 30_000) return;
+  ultimaDemora.set(device.id, agora);
+  console.log(`[${device.name}] o toque "${tecla}" levou ${ms} ms para chegar`);
+}
+
 async function handle(msg) {
   switch (msg.op) {
     case 'discover': {
@@ -405,15 +420,26 @@ async function handle(msg) {
       clearTimeout(drv.retry);
       return drv.connect();
     }
+    // O celular confere se a conexão está viva (ao voltar para a tela, por exemplo).
+    case 'ping': return 'pong';
+    case 'aquecer': {
+      // Acorda o aparelho (e a TV, que recebe o volume do Fire) antes do primeiro toque.
+      // Responde na hora: o celular usa a resposta também para saber que a conexão está viva.
+      const device = config.devices.find((d) => d.id === msg.device);
+      const alvos = [device && drivers.get(device.id), device?.kind === 'fire' ? volumeTarget(device, { key: 'mute' }) : null];
+      for (const drv of alvos) Promise.resolve().then(() => drv?.aquecer?.()).catch(() => {});
+      return null;
+    }
     default: {
       const device = config.devices.find((d) => d.id === msg.device);
       const drv = device && drivers.get(device.id);
       if (!drv) throw new Error('Aparelho não encontrado');
+      const inicio = Date.now();
       const tv = volumeTarget(device, msg.args);
-      if (tv) {
-        return tv.run(msg.args.key === 'mute' ? 'mute' : msg.args.key);
-      }
-      const data = await drv.run(String(msg.action), msg.args ?? {});
+      const data = tv
+        ? await tv.run(msg.args.key === 'mute' ? 'mute' : msg.args.key)
+        : await drv.run(String(msg.action), msg.args ?? {});
+      if (msg.action === 'key' || ACOES_DE_TECLA.has(msg.action)) anotarDemora(device, msg.args?.key ?? msg.action, Date.now() - inicio);
       if (msg.action === 'apps' && device.kind === 'fire') return rememberIcons(data);
       if (msg.action === 'apps' && device.kind === 'android') return withIcons(data);
       return data;

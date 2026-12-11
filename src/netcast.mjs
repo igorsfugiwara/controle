@@ -22,11 +22,16 @@ const ACTION_KEYS = {
   rewind: 'REWIND', fastForward: 'FASTFORWARD', screenOff: 'ENERGY', enter: 'ENTER',
 };
 
+/** Tecla que esperou mais que isso na fila não vale mais (a TV estava ocupada). */
+const TECLA_VELHA_MS = 2500;
+// Reaproveita a conexão com a TV entre um toque e outro (evita abrir TCP a cada tecla).
+const agent = new http.Agent({ keepAlive: true, maxSockets: 2 });
+
 function post(ip, path, body, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
     const data = body == null ? null : Buffer.from(body);
     const req = http.request({
-      host: ip, port: 8080, path, method: data ? 'POST' : 'GET', timeout: timeoutMs,
+      host: ip, port: 8080, path, method: data ? 'POST' : 'GET', timeout: timeoutMs, agent,
       headers: { 'content-type': 'application/atom+xml', ...(data ? { 'content-length': data.length } : {}) },
     }, (res) => {
       let text = '';
@@ -121,14 +126,24 @@ export class NetcastTv extends EventEmitter {
       `${XML}<command><session>${this.session}</session><type>${type}</type>${inner}</command>`);
     if (r.status === 401 && retry) { this.session = null; return this.command(type, inner, false); }
     if (r.status !== 200) throw new Error(`A TV respondeu ${r.status}`);
+    this.lastOk = Date.now();
     if (this.state !== 'conectada') this.setState('conectada');
   }
 
-  /** Uma tecla de cada vez; segurar o botão não acumula atraso. */
+  /** Deixa a sessão pronta antes do toque (o celular chama ao abrir o controle). */
+  aquecer() {
+    if (this.state !== 'conectada' || Date.now() - (this.lastOk ?? 0) < 15_000) return Promise.resolve();
+    return (this.session ? this.refreshVolume() : this.auth()).then(() => { this.lastOk = Date.now(); }).catch(() => {});
+  }
+
+  /** Uma tecla de cada vez, na ordem; tecla que esperou demais na fila é descartada. */
   key(code) {
-    if (this.inFlight >= 2) return Promise.resolve();
+    if (this.inFlight >= 4) return Promise.resolve({ pulada: true });
     this.inFlight++;
-    const p = this.chain.then(() => this.command('HandleKeyInput', `<value>${code}</value>`)).finally(() => { this.inFlight--; });
+    const apertou = Date.now();
+    const p = this.chain
+      .then(() => (Date.now() - apertou > TECLA_VELHA_MS ? { pulada: true } : this.command('HandleKeyInput', `<value>${code}</value>`)))
+      .finally(() => { this.inFlight--; });
     this.chain = p.catch(() => {});
     return p.catch((e) => {
       if (/ECONNREFUSED|EHOSTUNREACH|não respondeu|timeout/i.test(e.message)) { this.session = null; this.setState('desconectada'); this.scheduleReconnect(5000); }
@@ -158,14 +173,14 @@ export class NetcastTv extends EventEmitter {
       const name = String(args.key).toUpperCase();
       const code = NETCAST_KEYS[name];
       if (code === undefined) throw new Error('Essa tecla não existe nesta TV');
-      await this.key(code);
+      const r = await this.key(code);
       if (name.startsWith('VOLUME') || name === 'MUTE') setTimeout(() => this.refreshVolume(), 300);
-      return;
+      return r;
     }
     if (ACTION_KEYS[action]) {
-      await this.key(NETCAST_KEYS[ACTION_KEYS[action]]);
+      const r = await this.key(NETCAST_KEYS[ACTION_KEYS[action]]);
       if (/volume|mute/i.test(action)) setTimeout(() => this.refreshVolume(), 300);
-      return;
+      return r;
     }
     switch (action) {
       case 'move': return this.command('HandleTouchMove', `<x>${Math.round(args.dx) || 0}</x><y>${Math.round(args.dy) || 0}</y>`);

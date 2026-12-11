@@ -47,6 +47,22 @@ export class Lightning {
     this.ip = ip;
     this.token = token;
     this.lastOk = 0;
+    this.aquecendo = null;
+  }
+
+  /**
+   * Deixa o canal pronto antes do toque. Parado, o Fire põe o Wi-Fi para economizar
+   * e pode desligar o serviço da 8080: o primeiro toque depois disso levava segundos.
+   * O celular chama isto ao abrir o controle e de tempos em tempos enquanto ele está na tela.
+   */
+  aquecer() {
+    if (Date.now() - this.lastOk < 15_000) return Promise.resolve();
+    if (!this.aquecendo) {
+      this.aquecendo = this.call('GET', '/v1/FireTV/keyboard', undefined, { esperar: false })
+        .catch(() => {})
+        .finally(() => { this.aquecendo = null; });
+    }
+    return this.aquecendo;
   }
 
   headers(withToken = true) {
@@ -77,9 +93,11 @@ export class Lightning {
     } catch { return false; }
   }
 
-  async call(method, path, body, { retry = true } = {}) {
+  async call(method, path, body, { retry = true, esperar = true } = {}) {
+    // Se o canal está acordando, o toque espera por ele em vez de acordar de novo em paralelo.
+    if (esperar && this.aquecendo) await this.aquecendo;
     try {
-      const r = await request(method, `https://${this.ip}:8080${path}`, { headers: this.headers(), body });
+      const r = await request(method, `https://${this.ip}:8080${path}`, { headers: this.headers(), body, timeoutMs: 4000 });
       if (r.status === 401 || r.status === 403) {
         const err = new Error('O Fire não reconhece mais este computador. Pareie de novo.');
         err.code = 'TOKEN';
@@ -91,7 +109,7 @@ export class Lightning {
     } catch (e) {
       if (e.code === 'TOKEN' || !retry) throw e;
       await this.wake();
-      return this.call(method, path, body, { retry: false });
+      return this.call(method, path, body, { retry: false, esperar: false });
     }
   }
 

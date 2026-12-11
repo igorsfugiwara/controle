@@ -48,6 +48,9 @@ export const FIRE_APPS = [
   { id: 'com.droidlogic.mediacenter', title: 'Mídia', color: '#444' },
 ];
 
+/** Tecla que esperou mais que isso na fila não vale mais (o aparelho estava acordando). */
+export const TECLA_VELHA_MS = 2500;
+
 /** Entradas físicas dos aparelhos Android (TV Input Framework). */
 const INPUT_LABEL = { 9: 'HDMI', 3: 'AV', 1: 'Componente', 7: 'VGA' };
 
@@ -79,6 +82,7 @@ export class FireTv extends EventEmitter {
     this.retry = null;
     this.stopped = false;
     this.installed = null;
+    this.teclaVelhaMs = TECLA_VELHA_MS;
     this.isAndroid = device.kind === 'android';
     this.label = this.isAndroid ? 'O projetor' : 'O Fire';
   }
@@ -167,6 +171,11 @@ export class FireTv extends EventEmitter {
       case 'text': return guard(l.text(String(args.text ?? '').slice(0, 200)));
       case 'enter': return guard(this.queued(() => l.key('select')));
       case 'backspace': throw new Error('Para apagar, use o teclado da TV ou ligue a depuração ADB');
+      case 'teclado': {
+        // Se o teclado do Fire está na tela (só então o texto entra) e o que já está escrito nele.
+        const kb = await guard(l.call('GET', '/v1/FireTV/keyboard'));
+        return { aberto: Boolean(kb?.state) && kb.state !== 'hidden', texto: kb?.text ?? '' };
+      }
       case 'apps': {
         const list = await guard(l.apps());
         const known = new Map(FIRE_APPS.map((a) => [a.id, a]));
@@ -189,13 +198,28 @@ export class FireTv extends EventEmitter {
     }
   }
 
-  /** Uma tecla de cada vez; se o dedo segurar, não deixa empilhar atraso. */
+  /**
+   * Uma tecla de cada vez, na ordem. Se o Fire demorou (estava acordando), as teclas
+   * esperam; mas tecla apertada há mais de 2,5 s é descartada, para não sair andando sozinho.
+   */
   queued(fn) {
-    if ((this.pinQueue ?? 0) >= 2) return Promise.resolve();
+    if ((this.pinQueue ?? 0) >= 4) return Promise.resolve({ pulada: true });
     this.pinQueue = (this.pinQueue ?? 0) + 1;
-    const run = (this.pinChain ?? Promise.resolve()).then(fn).finally(() => { this.pinQueue--; });
+    const apertou = Date.now();
+    const run = (this.pinChain ?? Promise.resolve())
+      .then(() => (Date.now() - apertou > this.teclaVelhaMs ? { pulada: true } : fn()))
+      .finally(() => { this.pinQueue--; });
     this.pinChain = run.catch(() => {});
     return run;
+  }
+
+  /** Deixa o aparelho pronto antes do toque (o celular chama ao abrir o controle). */
+  aquecer() {
+    if (this.state !== 'conectada') return Promise.resolve();
+    if (this.mode === 'pin') return this.lightning.aquecer();
+    // ADB: o shell fica aberto; um comando vazio mantém a conexão viva.
+    if (this.shell && Date.now() - (this.lastExec ?? 0) > 15_000) return this.exec('true', 3000).catch(() => {});
+    return Promise.resolve();
   }
 
   openShell() {
@@ -219,6 +243,7 @@ export class FireTv extends EventEmitter {
       for (const w of this.waiters) w.reject(new Error(`${this.label} desconectou`));
       this.waiters = [];
       this.busy = false;
+      for (const b of this.queue) b.reject(new Error(`${this.label} desconectou`));
       this.queue = [];
       this.setState('desconectada');
       this.scheduleReconnect(2000);
@@ -228,6 +253,7 @@ export class FireTv extends EventEmitter {
   exec(cmd, timeoutMs = 8000) {
     if (!this.shell) return Promise.reject(new Error(`${this.label} está desconectado`));
     const id = ++this.seq;
+    this.lastExec = Date.now();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         const i = this.waiters.findIndex((x) => x.id === id);
@@ -243,21 +269,30 @@ export class FireTv extends EventEmitter {
     });
   }
 
-  /** Teclas vão numa fila; se o celular mandar várias seguidas, saem juntas num só comando. */
+  /**
+   * Teclas vão numa fila; se o celular mandar várias seguidas, saem juntas num só comando.
+   * A promessa só resolve quando o aparelho executou: é o "chegou" que o celular mostra.
+   */
   pressKey(code, { long = false } = {}) {
     if (this.state !== 'conectada') return Promise.reject(new Error(`${this.label} está desconectado`));
     if (long) return this.exec(`input keyevent --longpress ${code}`);
-    if (this.queue.length >= 8) return Promise.resolve(); // não acumula atraso
-    this.queue.push(code);
-    this.drain();
-    return Promise.resolve();
+    if (this.queue.length >= 8) return Promise.resolve({ pulada: true }); // não acumula atraso
+    return new Promise((resolve, reject) => {
+      this.queue.push({ code, resolve, reject });
+      this.drain();
+    });
   }
 
   async drain() {
     if (this.busy || !this.queue.length) return;
     this.busy = true;
     const batch = this.queue.splice(0, this.queue.length);
-    try { await this.exec(`input keyevent ${batch.join(' ')}`); } catch {}
+    try {
+      await this.exec(`input keyevent ${batch.map((b) => b.code).join(' ')}`);
+      for (const b of batch) b.resolve();
+    } catch (e) {
+      for (const b of batch) b.reject(e);
+    }
     this.busy = false;
     this.drain();
   }
@@ -318,6 +353,11 @@ export class FireTv extends EventEmitter {
         return this.exec(`input keyevent ${Array(n).fill(67).join(' ')}`);
       }
       case 'enter': return this.pressKey(66);
+      case 'teclado': {
+        // Pelo ADB o texto entra como teclas: vale até em app com teclado próprio na tela.
+        const out = await this.exec('dumpsys input_method | grep -c "mInputShown=true"', 3000).catch(() => '0');
+        return { aberto: Number.parseInt(out, 10) > 0, texto: null, teclas: true };
+      }
       case 'apps': return this.apps();
       case 'inputs': return this.inputs();
       case 'setInput': return this.setInput(String(args.id ?? ''));
