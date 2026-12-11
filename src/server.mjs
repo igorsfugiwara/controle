@@ -298,7 +298,8 @@ httpsServer.on('tlsClientError', (e, sock) => {
 });
 
 // HTTP e HTTPS na mesma porta: o primeiro byte de uma conexão TLS é sempre 0x16.
-const porta = criarTcp((sock) => {
+const porta = criarTcp(aoConectar);
+function aoConectar(sock) {
   sock.on('error', () => {});
   sock.setTimeout(15_000, () => sock.destroy());
   sock.once('data', (primeiro) => {
@@ -308,7 +309,32 @@ const porta = criarTcp((sock) => {
     (primeiro[0] === 0x16 ? httpsServer : httpServer).emit('connection', sock);
     process.nextTick(() => sock.resume());
   });
-});
+}
+
+// Endereço curto: com as portas padrão (443 e 80) também abertas, basta digitar
+// controle.local. No Linux elas pedem uma liberação única (sysctl); sem ela, segue na 8787.
+const PORTAS_CURTAS = (process.env.CONTROLE_PORTAS_CURTAS ?? '443,80').split(',').map(Number).filter((n) => n > 0);
+const extras = [];
+function ouvirTambem(numero) {
+  return new Promise((resolve) => {
+    const s = criarTcp(aoConectar);
+    s.once('error', (e) => resolve(e.code ?? 'erro'));
+    s.listen(numero, '0.0.0.0', () => { s.on('error', () => {}); extras.push(s); resolve(null); });
+  });
+}
+async function abrirPortasCurtas() {
+  for (const numero of PORTAS_CURTAS) {
+    const falha = await ouvirTambem(numero);
+    if (!falha) continue;
+    for (const s of extras.splice(0)) s.close();
+    if (falha === 'EACCES') {
+      console.log('Para abrir só com "controle.local" (sem :8787), libere as portas 80 e 443 uma vez, no terminal:');
+      console.log("  echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/60-controle.conf && sudo sysctl --system && systemctl --user restart controle");
+    } else console.log(`A porta ${numero} já está em uso por outro programa: o controle segue só na ${PORT}.`);
+    return false;
+  }
+  return PORTAS_CURTAS.length > 0;
+}
 
 // ---- WebSocket com o celular (só pareado, só da própria página) ----
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
@@ -495,6 +521,7 @@ porta.listen(PORT, '0.0.0.0', () => {
     stopMdns = mdns.stop;
   }
   console.log(`Celular novo: abra http://${MDNS_NAME ? `${MDNS_NAME}.local` : ipsDaRede()[0]}:${PORT} para instalar o certificado`);
+  abrirPortasCurtas().then((ok) => { if (ok && MDNS_NAME) console.log(`Endereço curto no ar: https://${MDNS_NAME}.local`); });
   console.log('e rode "npm run parear" aqui no computador para pegar o código.');
   console.log(`Impressão digital do certificado: ${certs.impressao}`);
   console.log(`Celulares pareados: ${portaria.sessoes.length}. Aparelhos salvos em ${CONFIG_FILE}; adb: ${ADB}`);
@@ -521,6 +548,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     for (const d of drivers.values()) d.stop();
     stopMdns();
     porta.close();
+    for (const s of extras) s.close();
     process.exit(0);
   });
 }
