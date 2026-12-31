@@ -551,6 +551,7 @@ function openSheet(kind, dev) {
   if (kind === 'numbers') return openNumbers(dev);
   if (kind === 'keyboard') return openKeyboard(dev);
   if (kind === 'touchpad') return openTouchpad(dev);
+  if (kind === 'som') return openSom(dev);
 }
 
 async function openInputs(dev) {
@@ -746,6 +747,143 @@ function openTouchpad(dev) {
     h('div', { class: 'kbd__row', style: { marginTop: '10px' } },
       h('button', { class: 'btn', onclick: () => run(dev.id, 'key', { key: 'BACK' }) }, 'Voltar'),
       h('button', { class: 'btn', onclick: () => run(dev.id, 'key', { key: 'HOME' }) }, 'Início'))));
+}
+
+// ---------- compressor de som ----------
+// Um fader de mesa: 0 desliga, 100 segura ao máximo. Quem comprime é um app no próprio
+// aparelho; aqui só vai o número. Ao arrastar, a ponte pula direto para onde o dedo está.
+const nomeNivel = (n) => (n === 0 ? 'Desligado' : n < 35 ? 'Leve' : n < 70 ? 'Médio' : 'Forte');
+
+async function openSom(dev) {
+  const agora = devices.find((x) => x.id === dev.id) ?? dev;
+  if (agora.kind === 'fire' && agora.mode === 'pin') {
+    showSheet('Compressor de som', h('div', { class: 'som-aviso' },
+      h('p', {}, 'O compressor roda dentro do Fire, e para isso a ponte precisa da depuração ADB. Hoje o Fire está conectado só pelo PIN.'),
+      h('ol', {},
+        h('li', {}, 'No Fire: Configurações → Minha Fire TV → Sobre.'),
+        h('li', {}, 'Clique 7 vezes no nome do aparelho.'),
+        h('li', {}, 'Volte → Opções do desenvolvedor → Depuração ADB → Ativado.'),
+        h('li', {}, 'Na engrenagem daqui, toque em Reconectar e aceite o aviso na TV.'))));
+    return;
+  }
+
+  let nivel = 0;
+  let arrastando = false;
+  let instalado = true;
+  const numero = h('output', { class: 'fader__num' }, '–');
+  const cap = h('div', { class: 'fader__cap' });
+  const cheio = h('div', { class: 'fader__cheio' });
+  const trilho = h('div', { class: 'fader__trilho' }, cheio, cap);
+  const fader = h('div', {
+    class: 'fader', role: 'slider', tabindex: '0', 'aria-label': 'Compressor', 'aria-orientation': 'vertical',
+    'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0', 'aria-disabled': 'true',
+  }, h('div', { class: 'fader__escala', 'aria-hidden': 'true' }, ...[100, 75, 50, 25, 0].map((v) => h('span', {}, v))), trilho);
+  const nome = h('b', { class: 'som__nome' }, 'Vendo o aparelho…');
+  const recado = h('p', { class: 'som__recado', role: 'status' });
+  const testar = h('button', { class: 'btn som__testar', disabled: true }, 'Testar');
+
+  const desenhar = () => {
+    fader.style.setProperty('--v', nivel / 100);
+    fader.setAttribute('aria-valuenow', nivel);
+    fader.setAttribute('aria-valuetext', `${nivel}, ${nomeNivel(nivel)}`);
+    numero.textContent = nivel;
+    nome.textContent = nomeNivel(nivel);
+  };
+  const avisar = (texto, ruim = false) => { recado.textContent = texto; recado.classList.toggle('is-ruim', ruim); };
+
+  // Um envio por vez; o que mudar no meio vai no seguinte.
+  let enviando = false;
+  let falta = null;
+  const mandar = async (n) => {
+    falta = n;
+    if (enviando) return;
+    enviando = true;
+    try {
+      while (falta !== null) {
+        const alvo = falta;
+        falta = null;
+        if (!instalado) avisar('Instalando o app do som no aparelho (só na primeira vez)…');
+        await call({ device: dev.id, action: 'somNivel', args: { nivel: alvo } }, { quiet: true, prazo: 75_000 });
+        instalado = true;
+        avisar('');
+      }
+    } catch (e) {
+      falta = null;
+      avisar(e.message, true);
+    } finally { enviando = false; }
+  };
+  const mudar = (n) => {
+    n = Math.round(Math.max(0, Math.min(100, n)));
+    if (n === nivel) return;
+    if (n === 0 || n === 100 || (n - 50) * (nivel - 50) <= 0) buzz(8); // encostou na ponta ou passou do meio
+    nivel = n;
+    desenhar();
+    mandar(n);
+  };
+
+  let pega = 0; // distância entre o dedo e o meio do botão, para ele não pular ao ser pego
+  const doDedo = (y) => {
+    const r = trilho.getBoundingClientRect();
+    return (1 - (y - r.top) / r.height) * 100;
+  };
+  fader.addEventListener('pointerdown', (e) => {
+    if (fader.getAttribute('aria-disabled') === 'true') return;
+    e.preventDefault();
+    fader.setPointerCapture(e.pointerId);
+    fader.focus({ preventScroll: true });
+    arrastando = true;
+    fader.classList.add('is-down');
+    const y = doDedo(e.clientY);
+    pega = cap.contains(e.target) ? nivel - y : 0;
+    mudar(y + pega);
+  });
+  fader.addEventListener('pointermove', (e) => { if (arrastando) mudar(doDedo(e.clientY) + pega); });
+  const largar = () => { arrastando = false; fader.classList.remove('is-down'); };
+  fader.addEventListener('pointerup', largar);
+  fader.addEventListener('pointercancel', largar);
+  fader.addEventListener('keydown', (e) => {
+    if (fader.getAttribute('aria-disabled') === 'true') return;
+    const passo = { ArrowUp: 5, ArrowRight: 5, ArrowDown: -5, ArrowLeft: -5, PageUp: 25, PageDown: -25, Home: -100, End: 100 }[e.key];
+    if (passo) { e.preventDefault(); mudar(nivel + passo); }
+  });
+
+  let contagem = null;
+  testar.addEventListener('click', async () => {
+    buzz();
+    testar.disabled = true;
+    if (!instalado) avisar('Instalando o app do som no aparelho (só na primeira vez)…');
+    try {
+      const r = await call({ device: dev.id, action: 'somTeste' }, { quiet: true, prazo: 75_000 });
+      instalado = true;
+      let s = r.segundos;
+      avisar(`Escute: o som do filme quase sumiu? Volta em ${s} s`);
+      contagem = setInterval(() => {
+        if (--s > 0) { avisar(`Escute: o som do filme quase sumiu? Volta em ${s} s`); return; }
+        clearInterval(contagem);
+        testar.disabled = false;
+        avisar('Se o som sumiu e voltou, o fader funciona neste app. Se não mudou nada, este app manda o som por fora: ponha a saída de áudio do aparelho em estéreo (PCM) e teste de novo.');
+      }, 1000);
+    } catch (e) { avisar(e.message, true); testar.disabled = false; }
+  });
+
+  showSheet('Compressor de som', h('div', { class: 'som' },
+    h('div', { class: 'som__canal' }, numero, fader),
+    h('div', { class: 'som__lado' },
+      nome,
+      h('p', { class: 'som__texto' }, 'Quanto mais alto o fader, mais perto o diálogo e a explosão ficam um do outro.'),
+      testar, recado)));
+  sheetCleanup = () => clearInterval(contagem);
+
+  try {
+    const e = await call({ device: dev.id, action: 'som' }, { quiet: true });
+    if (!e.serve) { nome.textContent = 'Não dá neste aparelho'; avisar(`O compressor precisa de Android 9 ou mais novo${e.sdk ? ` (este é API ${e.sdk})` : ''}.`, true); return; }
+    instalado = e.instalado;
+    nivel = e.nivel;
+    fader.setAttribute('aria-disabled', 'false');
+    testar.disabled = false;
+    desenhar();
+    if (!instalado) avisar('Na primeira vez, a ponte instala um app pequeno no aparelho.');
+  } catch (e) { nome.textContent = 'Sem resposta'; avisar(e.message, true); }
 }
 
 // ---------- aparelhos e ajustes ----------

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- O compressor de áudio do Controle. Sem tela, sem internet: só obedece à ponte, pelo ADB. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="br.com.controle.som"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <!-- 28 = Android 9, o primeiro com o efeito DynamicsProcessing.
+         targetSdk 25 de propósito: instalado só por ADB, e assim não precisa de canal de notificação. -->
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="25" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+
+    <application android:label="Controle: som" android:allowBackup="false">
+        <!-- DUMP: só o ADB (shell) e o próprio sistema têm. Outro app do aparelho não consegue mexer aqui. -->
+        <service
+            android:name=".SomService"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Lightning } from './fire-lightning.mjs';
+import { Som } from './som.mjs';
 
 const LOCAL_ADB = join(homedir(), '.local/share/controle/platform-tools/adb');
 export const ADB = process.env.ADB ?? (existsSync(LOCAL_ADB) ? LOCAL_ADB : 'adb');
@@ -83,6 +84,10 @@ export class FireTv extends EventEmitter {
     this.stopped = false;
     this.installed = null;
     this.teclaVelhaMs = TECLA_VELHA_MS;
+    this.som = new Som({
+      exec: (cmd, ms) => this.exec(cmd, ms),
+      instalar: (apk) => adb(['-s', this.serial, 'install', '-r', apk], 60_000),
+    });
     this.isAndroid = device.kind === 'android';
     this.label = this.isAndroid ? 'O projetor' : 'O Fire';
   }
@@ -171,6 +176,7 @@ export class FireTv extends EventEmitter {
       case 'text': return guard(l.text(String(args.text ?? '').slice(0, 200)));
       case 'enter': return guard(this.queued(() => l.key('select')));
       case 'backspace': throw new Error('Para apagar, use o teclado da TV ou ligue a depuração ADB');
+      case 'som': case 'somNivel': case 'somTeste': throw new Error('O compressor de som precisa da depuração ADB ligada no Fire');
       case 'teclado': {
         // Se o teclado do Fire está na tela (só então o texto entra) e o que já está escrito nele.
         const kb = await guard(l.call('GET', '/v1/FireTV/keyboard'));
@@ -226,6 +232,7 @@ export class FireTv extends EventEmitter {
     const sh = spawn(ADB, ['-s', this.serial, 'shell'], { stdio: ['pipe', 'pipe', 'pipe'] });
     this.shell = sh;
     this.buffer = '';
+    this.som.esquecer();
     sh.stdout.on('data', (d) => {
       this.buffer += d.toString();
       let m;
@@ -359,6 +366,9 @@ export class FireTv extends EventEmitter {
         return { aberto: Number.parseInt(out, 10) > 0, texto: null, teclas: true };
       }
       case 'apps': return this.apps();
+      case 'som': return this.som.estado();
+      case 'somNivel': return this.som.nivel(Number(args.nivel));
+      case 'somTeste': return this.som.teste();
       case 'inputs': return this.inputs();
       case 'setInput': return this.setInput(String(args.id ?? ''));
       case 'launch': {

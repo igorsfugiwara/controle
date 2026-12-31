@@ -194,6 +194,21 @@ configurações de rede da TV ou na lista de aparelhos conectados do roteador.
   - **Windows:** descompacte em `C:\platform-tools` e ligue a ponte com
     `set ADB=C:\platform-tools\adb.exe` antes do `npm start` (ou adicione a pasta ao PATH).
 
+### Compressor de som (diálogo baixo, explosão alta)
+
+No controle do Fire ou do projetor, o botão com os **faders** abre o compressor. É um fader só: em
+0 está desligado; quanto mais alto, mais perto o diálogo e a explosão ficam um do outro.
+
+- Precisa da **depuração ADB** (acima) e de **Android 9 ou mais novo**. Fire com Vega OS não serve.
+- Na primeira vez a ponte instala sozinha um app pequeno no aparelho (sem tela e sem internet).
+  O som é tratado lá dentro; nada passa pelo computador.
+- **Testar** abaixa o som por 5 segundos. Se o filme abaixar junto, o fader funciona naquele app. Se
+  não mudar nada, o app está mandando o som por fora (Dolby direto para a TV): nas configurações de
+  áudio do aparelho, escolha **Estéreo** ou **PCM** e teste de novo. Alguns apps podem não deixar.
+- O compressor abaixa a parte alta mais do que levanta a baixa, para nunca estourar. Aumente o
+  volume da TV uma vez para compensar.
+- Reiniciar o aparelho volta o fader para 0. Para tirar o app: `adb uninstall br.com.controle.som`.
+
 **Dica:** no roteador, reserve um IP fixo (reserva de DHCP) para o **computador**. Se o IP
 dele mudar, o endereço do controle no celular muda junto. A ponte já acompanha sozinha a TV e o
 Fire quando eles trocam de IP.
@@ -365,6 +380,9 @@ dele). Todos só podem ser lidos pelo seu usuário.
   `lg.mjs` (webOS, WebSocket 3001/3000), `netcast.mjs` (LG 2012–2013, HTTP/ROAP 8080),
   `samsung.mjs` (Tizen, WebSocket 8001/8002), `fire.mjs` (ADB 5555, e `fire-lightning.mjs`,
   o canal do app oficial da Amazon pareado por PIN), e o mesmo `fire.mjs` para Android via ADB.
+- `src/som.mjs`: instala e comanda o compressor pelo ADB. O app fica em `som/app/` (Java, sem Gradle;
+  `som/app/compilar.sh` refaz o `som/controle-som.apk`) e usa o `DynamicsProcessing` do Android no som
+  geral. A curva do fader está em `Curva.java`. Mudou o app? Suba o `versionCode` e o `VERSAO_APK`.
 - `public/`: a página do controle (HTML, CSS e JS puros, sem build).
 - Porta: `PORT=8787` (padrão). Arquivo de aparelhos: `CONTROLE_CONFIG=/caminho/aparelhos.json`.
   ADB: `ADB=/caminho/adb`. Nome na rede: `CONTROLE_NOME=controle` (padrão; vazio desliga).
